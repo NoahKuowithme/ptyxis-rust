@@ -617,6 +617,26 @@ impl PaletteCatalog {
         });
     }
 
+    /// Drop every discovered palette, back to the two built-ins. The full
+    /// catalog (hundreds of parsed palettes from the installed binary) is
+    /// only needed while the selector is open or a theme is being applied;
+    /// keeping it resident for the process lifetime is pure idle cost.
+    /// Callers keep the one palette they actually use. Reloading is lazy
+    /// and idempotent via `load_discovered_full`.
+    pub fn unload(&mut self) {
+        if !self.loaded {
+            return;
+        }
+        self.palettes = builtin_palettes();
+        self.palettes.shrink_to_fit();
+        self.loaded = false;
+        self.errors.clear();
+        self.errors.shrink_to_fit();
+        self.discovery_notes.clear();
+        self.discovery_notes.shrink_to_fit();
+        self.installed_source = None;
+    }
+
     pub fn load_discovered(&mut self, user_dir: &Path, installed_dirs: &[PathBuf]) {
         self.load_discovered_full(user_dir, installed_dirs, Vec::new(), None, Vec::new());
     }

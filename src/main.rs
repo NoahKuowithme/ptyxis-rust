@@ -10,6 +10,7 @@ use ptyxis_rust::dressing::{Dressing, DressingColors};
 use ptyxis_rust::installed::discover_installed_palettes;
 use ptyxis_rust::layout::{ClosePaneResult, Layout, LayoutNode, PaneId, SplitId, SplitOrientation};
 use ptyxis_rust::palette::{import_palette, PaletteCatalog};
+use ptyxis_rust::process::{scarf_for_shell, Scarf};
 use ptyxis_rust::profile::{
     CursorBlinkMode, CursorShape, EraseBinding, ExitAction, PreserveDirectory, Profile,
 };
@@ -29,7 +30,6 @@ use vte::prelude::*;
 // GNOME release, and it must not collide with an installed Ptyxis.
 const APP_ID: &str = "dev.ptyxis.Rust";
 const APP_NAME: &str = "Ptyxis Rust";
-const DEFAULT_FONT_SIZE: f64 = 10.0;
 
 #[derive(Debug, Clone)]
 struct Options {
@@ -171,13 +171,18 @@ fn load_session() -> Option<Session> {
 fn schedule_malloc_trim() {
     // Return free heap pages after panes/tabs close. This is delayed so it
     // never runs on an input or resize path.
-    glib::timeout_add_seconds_local_once(5, || unsafe {
+    glib::timeout_add_seconds_local_once(1, || unsafe {
         libc::malloc_trim(0);
     });
 }
 
 fn rgba(value: &str) -> Option<gtk::gdk::RGBA> {
     gtk::gdk::RGBA::parse(value).ok()
+}
+
+/// Upstream zoom levels -14..=14; each step multiplies by sqrt(1.2).
+fn zoom_scale(level: i32) -> f64 {
+    1.2f64.powf(level.clamp(-14, 14) as f64 / 2.0)
 }
 
 fn command_for_profile(profile: &Profile, explicit: Option<Vec<String>>) -> Vec<String> {
@@ -244,6 +249,9 @@ struct Pane {
     title: RefCell<String>,
     profile_uuid: RefCell<String>,
     command: RefCell<Vec<String>>,
+    /// Shell/custom-command pid from the VTE spawn callback, for
+    /// foreground-process (superuser/remote scarf) tracking.
+    child_pid: Cell<Option<i32>>,
 }
 
 impl Pane {
@@ -262,6 +270,8 @@ impl Pane {
 
 struct TabState {
     page: RefCell<Option<adw::TabPage>>,
+    /// Upstream zoom level: -14..=14, scale = 1.2^(level/2), per tab.
+    zoom_level: Cell<i32>,
     holder: gtk::Box,
     layout: RefCell<Layout>,
     panes: RefCell<HashMap<PaneId, Rc<Pane>>>,
@@ -314,6 +324,18 @@ impl TabState {
         // only the GtkPaned containers are recreated from the model.
         // Snapshot first: unparenting emits GTK signals whose callbacks may
         // touch the pane map; never iterate it under a borrow.
+        // Clear old Paned children through the Paned API first. Directly
+        // unparenting a Paned child leaves the Paned holding a stale
+        // child pointer; when the old Paned is disposed a frame later it
+        // unparents the widget again, wherever it was reparented to —
+        // after close-pane that left the remaining pane parentless,
+        // unmapped, and dead to input.
+        let old_split_widgets = std::mem::take(&mut *self.split_widgets.borrow_mut());
+        for paned in old_split_widgets.values() {
+            paned.set_start_child(gtk::Widget::NONE);
+            paned.set_end_child(gtk::Widget::NONE);
+        }
+        drop(old_split_widgets);
         let panes: Vec<Rc<Pane>> = self.panes.borrow().values().cloned().collect();
         for pane in panes {
             if pane.scrolled.parent().is_some() {
@@ -323,10 +345,6 @@ impl TabState {
         while let Some(child) = self.holder.first_child() {
             self.holder.remove(&child);
         }
-        // Drop old Paned widgets outside the borrow; destroying them can
-        // emit position notifications that rebuild split widgets.
-        let old_split_widgets = std::mem::take(&mut *self.split_widgets.borrow_mut());
-        drop(old_split_widgets);
 
         // Clone the model before building widgets: Paned construction and
         // position notifications can re-enter the layout borrow.
@@ -344,6 +362,31 @@ impl TabState {
             self.holder.append(&widget);
         }
         self.schedule_paned_positions();
+        // Reparented VTE widgets can come back with a stale allocation
+        // and no focus (blank pane, dead input after close-pane).
+        // Force a resize pass and re-grab focus for the focused pane.
+        self.holder.queue_resize();
+        let panes: Vec<Rc<Pane>> = self.panes.borrow().values().cloned().collect();
+        for pane in panes {
+            pane.scrolled.queue_resize();
+            pane.terminal.queue_resize();
+            pane.terminal.queue_draw();
+        }
+        if let Some(pane) = self.focused_pane() {
+            // The previously focused widget may have just been destroyed
+            // (close-pane); a single idle grab can race its teardown.
+            let frames = Rc::new(Cell::new(0));
+            self.holder.add_tick_callback(move |holder, _| {
+                pane.terminal.grab_focus();
+                let next = frames.get() + 1;
+                frames.set(next);
+                if next >= 5 {
+                    glib::ControlFlow::Break
+                } else {
+                    glib::ControlFlow::Continue
+                }
+            });
+        }
         self.update_title();
     }
 
@@ -546,7 +589,14 @@ struct WindowState {
     dressing_provider: gtk::CssProvider,
     dressing_class: String,
     dressing_queued: Cell<bool>,
-    zoom_delta: Cell<f64>,
+    scarf: Cell<Scarf>,
+    primary_button: gtk::MenuButton,
+    profiles_button: gtk::Button,
+    find_revealer: gtk::Revealer,
+    find_entry: gtk::SearchEntry,
+    find_match_case: gtk::CheckButton,
+    find_whole_words: gtk::CheckButton,
+    find_use_regex: gtk::CheckButton,
     save_session: bool,
     save_pending: Cell<bool>,
     focus_grace_until: Cell<Instant>,
@@ -670,20 +720,12 @@ impl WindowState {
         });
 
         // Font: the system monospace font (org.gnome.desktop.interface)
-        // for use-system-font profiles, otherwise the profile font, plus
-        // this window's temporary zoom delta.
-        let mut description =
+        // for use-system-font profiles, otherwise the profile font. Zoom
+        // is VTE font scale (upstream semantics), applied per tab.
+        let description =
             gtk::pango::FontDescription::from_string(&profile_font_description(profile));
-        let base_size = if description.size() > 0 {
-            description.size() as f64 / gtk::pango::SCALE as f64
-        } else {
-            DEFAULT_FONT_SIZE
-        };
-        description.set_size(
-            ((base_size + self.zoom_delta.get()).clamp(6.0, 32.0) * gtk::pango::SCALE as f64)
-                as i32,
-        );
         terminal.set_font(Some(&description));
+        terminal.set_font_scale(zoom_scale(self.zoom_level_for(terminal)));
 
         let palette = self.shared.palette(&profile.palette);
         let variant = palette.variant(adw::StyleManager::default().is_dark());
@@ -726,6 +768,120 @@ impl WindowState {
             terminal.set_color_bold(Some(&foreground));
         } else {
             terminal.set_color_bold(None);
+        }
+    }
+
+    fn zoom_level_for(&self, terminal: &vte::Terminal) -> i32 {
+        let tabs: Vec<Rc<TabState>> = self.tabs.borrow().clone();
+        for tab in tabs {
+            let panes: Vec<Rc<Pane>> = tab.panes.borrow().values().cloned().collect();
+            if panes.iter().any(|pane| &pane.terminal == terminal) {
+                return tab.zoom_level.get();
+            }
+        }
+        0
+    }
+
+    fn set_tab_zoom(&self, tab: &Rc<TabState>, level: i32) {
+        tab.zoom_level.set(level.clamp(-14, 14));
+        let panes: Vec<Rc<Pane>> = tab.panes.borrow().values().cloned().collect();
+        for pane in panes {
+            pane.terminal
+                .set_font_scale(zoom_scale(tab.zoom_level.get()));
+        }
+    }
+
+    fn zoom_selected_tab(&self, delta: i32) {
+        if let Some(tab) = self.selected_tab() {
+            let level = tab.zoom_level.get() + delta;
+            self.set_tab_zoom(&tab, level);
+        }
+    }
+
+    /// Upstream Ctrl+C semantics: the copy action is disabled when the
+    /// focused terminal has no selection, so the accelerator does not
+    /// consume the key and VTE delivers ^C (SIGINT) to the shell. With a
+    /// selection the action is enabled and Ctrl+C copies.
+    fn update_copy_action(&self) {
+        let has_selection = self
+            .selected_tab()
+            .and_then(|tab| tab.focused_pane())
+            .map(|pane| pane.terminal.has_selection())
+            .unwrap_or(false);
+        if let Some(action) = self
+            .window
+            .lookup_action("copy")
+            .and_then(|action| action.downcast::<gio::SimpleAction>().ok())
+        {
+            action.set_enabled(has_selection);
+        }
+    }
+
+    fn focused_terminal(&self) -> Option<vte::Terminal> {
+        self.selected_tab()
+            .and_then(|tab| tab.focused_pane())
+            .map(|pane| pane.terminal.clone())
+    }
+
+    fn update_find(&self, direction: i32) {
+        let Some(terminal) = self.focused_terminal() else {
+            return;
+        };
+        let text = self.find_entry.text().to_string();
+        if text.is_empty() {
+            terminal.search_set_regex(None, 0);
+            return;
+        }
+        // PCRE2 flags, as upstream find bar: MULTILINE always, CASELESS
+        // unless Match Case. Literal text unless Use Regex.
+        const PCRE2_CASELESS: u32 = 0x0000_0008;
+        const PCRE2_MULTILINE: u32 = 0x0000_0400;
+        let mut flags = PCRE2_MULTILINE;
+        if !self.find_match_case.is_active() {
+            flags |= PCRE2_CASELESS;
+        }
+        let mut query = if self.find_use_regex.is_active() {
+            text
+        } else {
+            // Literal search: escape PCRE2 metacharacters.
+            let mut escaped = String::with_capacity(text.len());
+            for ch in text.chars() {
+                if "\\.^$|()[]{}*+?".contains(ch) {
+                    escaped.push('\\');
+                }
+                escaped.push(ch);
+            }
+            escaped
+        };
+        if self.find_whole_words.is_active() {
+            query = format!(r"\b{query}\b");
+        }
+        match vte::Regex::for_search(&query, flags) {
+            Ok(regex) => {
+                terminal.search_set_regex(Some(&regex), 0);
+                terminal.search_set_wrap_around(true);
+                if direction < 0 {
+                    terminal.search_find_previous();
+                } else if direction > 0 {
+                    terminal.search_find_next();
+                }
+            }
+            Err(_) => terminal.search_set_regex(None, 0),
+        }
+    }
+
+    fn present_find(&self) {
+        self.find_revealer.set_reveal_child(true);
+        self.find_entry.grab_focus();
+        self.find_entry.select_region(0, -1);
+        self.update_find(0);
+    }
+
+    fn dismiss_find(&self) {
+        self.find_revealer.set_reveal_child(false);
+        if let Some(terminal) = self.focused_terminal() {
+            terminal.search_set_regex(None, 0);
+            terminal.grab_focus();
         }
     }
 
@@ -835,6 +991,36 @@ impl WindowState {
         });
     }
 
+    /// Poll the focused pane's foreground process group and toggle the
+    /// superuser/remote scarf classes on the window. Upstream tracks
+    /// this in its agent; here a 500ms /proc poll of one pane is cheap
+    /// and only touches CSS classes when the state actually changes.
+    fn update_scarf(&self) {
+        let scarf = self
+            .selected_tab()
+            .and_then(|tab| tab.focused_pane())
+            .and_then(|pane| pane.child_pid.get())
+            .map(scarf_for_shell)
+            .unwrap_or(Scarf::Normal);
+        if self.scarf.replace(scarf) == scarf {
+            return;
+        }
+        match scarf {
+            Scarf::Superuser => {
+                self.window.add_css_class("superuser");
+                self.window.remove_css_class("remote");
+            }
+            Scarf::Remote => {
+                self.window.add_css_class("remote");
+                self.window.remove_css_class("superuser");
+            }
+            Scarf::Normal => {
+                self.window.remove_css_class("superuser");
+                self.window.remove_css_class("remote");
+            }
+        }
+    }
+
     fn focused_profile_uuid(&self) -> String {
         self.selected_tab()
             .and_then(|tab| tab.focused_pane())
@@ -888,6 +1074,7 @@ impl WindowState {
             title: RefCell::new(String::new()),
             profile_uuid: RefCell::new(profile_uuid),
             command: RefCell::new(command.clone()),
+            child_pid: Cell::new(None),
         });
         self.apply_profile_to_pane(&pane);
 
@@ -915,6 +1102,64 @@ impl WindowState {
             }
         });
         terminal.add_controller(focus_controller);
+
+        // Ctrl+scroll zoom, upstream semantics: with Ctrl held the scroll
+        // is always consumed; it zooms this pane's tab only when
+        // enable-zoom-scroll-ctrl is on. Plain scroll is untouched.
+        {
+            let weak_tab = Rc::downgrade(tab);
+            let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+            let scroll_weak = scroll.downgrade();
+            scroll.connect_scroll_begin(move |scroll| {
+                if scroll
+                    .current_event_state()
+                    .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                {
+                    scroll.set_flags(
+                        gtk::EventControllerScrollFlags::VERTICAL
+                            | gtk::EventControllerScrollFlags::DISCRETE,
+                    );
+                }
+            });
+            scroll.connect_scroll_end(move |scroll| {
+                scroll.set_flags(gtk::EventControllerScrollFlags::VERTICAL);
+            });
+            scroll.connect_scroll(move |scroll, _dx, dy| {
+                if !scroll
+                    .current_event_state()
+                    .contains(gtk::gdk::ModifierType::CONTROL_MASK)
+                {
+                    return glib::Propagation::Proceed;
+                }
+                if let Some(tab) = weak_tab.upgrade() {
+                    if let Some(window) = tab.window.upgrade() {
+                        let enabled = window
+                            .shared
+                            .settings
+                            .borrow()
+                            .general
+                            .enable_zoom_scroll_ctrl;
+                        if enabled && dy != 0.0 {
+                            let delta = if dy < 0.0 { 1 } else { -1 };
+                            let level = tab.zoom_level.get() + delta;
+                            window.set_tab_zoom(&tab, level);
+                        }
+                    }
+                }
+                let _ = &scroll_weak;
+                glib::Propagation::Stop
+            });
+            terminal.add_controller(scroll);
+        }
+
+        {
+            let weak_tab = Rc::downgrade(tab);
+            terminal.connect_selection_changed(move |_| {
+                if let Some(window) = weak_tab.upgrade().and_then(|tab| tab.window.upgrade()) {
+                    window.update_copy_action();
+                }
+            });
+        }
 
         let weak_tab = Rc::downgrade(tab);
         terminal.connect_window_title_changed(move |terminal| {
@@ -1020,6 +1265,7 @@ impl WindowState {
                             let command = pane.command.borrow().clone();
                             let argv: Vec<&str> = command.iter().map(String::as_str).collect();
                             let cwd = pane.cwd.borrow().to_string_lossy().into_owned();
+                            let weak_pane = Rc::downgrade(&pane);
                             terminal.spawn_async(
                                 vte::PtyFlags::DEFAULT,
                                 Some(&cwd),
@@ -1029,7 +1275,11 @@ impl WindowState {
                                 || {},
                                 -1,
                                 None::<&gio::Cancellable>,
-                                |_| {},
+                                move |result| {
+                                    if let (Ok(pid), Some(pane)) = (result, weak_pane.upgrade()) {
+                                        pane.child_pid.set(Some(pid.0));
+                                    }
+                                },
                             );
                         }
                     }
@@ -1050,6 +1300,7 @@ impl WindowState {
             version_env.as_str(),
         ];
         let weak_terminal = terminal.downgrade();
+        let weak_pane = Rc::downgrade(&pane);
         terminal.spawn_async(
             vte::PtyFlags::DEFAULT,
             Some(&cwd_string),
@@ -1060,15 +1311,49 @@ impl WindowState {
             -1,
             None::<&gio::Cancellable>,
             move |result| {
-                if let Err(error) = result {
-                    if let Some(terminal) = weak_terminal.upgrade() {
-                        terminal.feed(format!("\r\nFailed to start shell: {error}\r\n").as_bytes());
+                match result {
+                    Ok(pid) => {
+                        if let Some(pane) = weak_pane.upgrade() {
+                            pane.child_pid.set(Some(pid.0));
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(terminal) = weak_terminal.upgrade() {
+                            terminal
+                                .feed(format!("\r\nFailed to start shell: {error}\r\n").as_bytes());
+                        }
                     }
                 }
             },
         );
 
         pane
+    }
+
+    fn show_context_menu(terminal: &vte::Terminal, x: f64, y: f64) {
+        terminal.grab_focus();
+        let menu = gio::Menu::new();
+        let edit = gio::Menu::new();
+        edit.append(Some("_Copy"), Some("win.copy"));
+        edit.append(Some("_Paste"), Some("win.paste"));
+        edit.append(Some("Select _All"), Some("win.select-all"));
+        menu.append_section(None, &edit);
+        let panes = gio::Menu::new();
+        panes.append(Some("Split _Right"), Some("win.split-right"));
+        panes.append(Some("Split _Down"), Some("win.split-down"));
+        panes.append(Some("_Equalize Panes"), Some("win.equalize-panes"));
+        panes.append(Some("_Maximize Pane"), Some("win.toggle-maximize-pane"));
+        panes.append(Some("Close Pane"), Some("win.close-pane"));
+        menu.append_section(None, &panes);
+
+        let popover = gtk::PopoverMenu::from_model(Some(&menu));
+        popover.set_has_arrow(false);
+        popover.set_parent(terminal);
+        popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+        popover.connect_closed(|popover| {
+            popover.unparent();
+        });
+        popover.popup();
     }
 
     fn install_context_menu(&self, terminal: &vte::Terminal) {
@@ -1079,29 +1364,7 @@ impl WindowState {
             let Some(terminal) = weak_terminal.upgrade() else {
                 return;
             };
-            terminal.grab_focus();
-            let menu = gio::Menu::new();
-            let edit = gio::Menu::new();
-            edit.append(Some("_Copy"), Some("win.copy"));
-            edit.append(Some("_Paste"), Some("win.paste"));
-            edit.append(Some("Select _All"), Some("win.select-all"));
-            menu.append_section(None, &edit);
-            let panes = gio::Menu::new();
-            panes.append(Some("Split _Right"), Some("win.split-right"));
-            panes.append(Some("Split _Down"), Some("win.split-down"));
-            panes.append(Some("_Equalize Panes"), Some("win.equalize-panes"));
-            panes.append(Some("_Maximize Pane"), Some("win.toggle-maximize-pane"));
-            panes.append(Some("Close Pane"), Some("win.close-pane"));
-            menu.append_section(None, &panes);
-
-            let popover = gtk::PopoverMenu::from_model(Some(&menu));
-            popover.set_has_arrow(false);
-            popover.set_parent(&terminal);
-            popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
-            popover.connect_closed(|popover| {
-                popover.unparent();
-            });
-            popover.popup();
+            Self::show_context_menu(&terminal, x, y);
             gesture.set_state(gtk::EventSequenceState::Claimed);
         });
         terminal.add_controller(gesture);
@@ -1115,8 +1378,14 @@ impl WindowState {
         let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
         holder.set_hexpand(true);
         holder.set_vexpand(true);
+        // New tabs inherit the active tab's zoom, as upstream.
+        let inherited_zoom = self
+            .selected_tab()
+            .map(|tab| tab.zoom_level.get())
+            .unwrap_or(0);
         let tab = Rc::new(TabState {
             page: RefCell::new(None),
+            zoom_level: Cell::new(inherited_zoom),
             holder: holder.clone(),
             layout: RefCell::new(layout),
             panes: RefCell::new(HashMap::new()),
@@ -1351,6 +1620,7 @@ fn build_window(
     edit.append(Some("_Copy"), Some("win.copy"));
     edit.append(Some("_Paste"), Some("win.paste"));
     edit.append(Some("Select _All"), Some("win.select-all"));
+    edit.append(Some("_Search"), Some("win.search"));
     primary_menu.append_section(None, &edit);
     let view = gio::Menu::new();
     view.append(Some("Zoom _In"), Some("win.zoom-in"));
@@ -1390,11 +1660,47 @@ fn build_window(
     new_tab_button.add_css_class("flat");
     tab_bar.set_end_action_widget(Some(&new_tab_button));
 
+    // Find bar (upstream layout: entry, prev/next, match options, close),
+    // revealed under the tab bar; searches the focused pane.
+    let find_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Search")
+        .hexpand(true)
+        .build();
+    let find_prev = gtk::Button::from_icon_name("go-up-symbolic");
+    find_prev.set_tooltip_text(Some("Previous Match"));
+    find_prev.add_css_class("flat");
+    let find_next = gtk::Button::from_icon_name("go-down-symbolic");
+    find_next.set_tooltip_text(Some("Next Match"));
+    find_next.add_css_class("flat");
+    let find_match_case = gtk::CheckButton::with_label("Match Case");
+    let find_whole_words = gtk::CheckButton::with_label("Whole Words");
+    let find_use_regex = gtk::CheckButton::with_label("Regex");
+    let find_close = gtk::Button::from_icon_name("window-close-symbolic");
+    find_close.set_tooltip_text(Some("Close Search"));
+    find_close.add_css_class("flat");
+    let find_box = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    find_box.set_margin_top(6);
+    find_box.set_margin_bottom(6);
+    find_box.set_margin_start(12);
+    find_box.set_margin_end(12);
+    find_box.append(&find_entry);
+    find_box.append(&find_prev);
+    find_box.append(&find_next);
+    find_box.append(&find_match_case);
+    find_box.append(&find_whole_words);
+    find_box.append(&find_use_regex);
+    find_box.append(&find_close);
+    let find_revealer = gtk::Revealer::builder()
+        .transition_type(gtk::RevealerTransitionType::SlideDown)
+        .child(&find_box)
+        .build();
+
     let toast_overlay = adw::ToastOverlay::new();
     toast_overlay.set_child(Some(&tab_view));
     let toolbar = adw::ToolbarView::new();
     toolbar.add_top_bar(&header);
     toolbar.add_top_bar(&tab_bar);
+    toolbar.add_top_bar(&find_revealer);
     toolbar.set_content(Some(&toast_overlay));
 
     let (default_width, default_height) = {
@@ -1448,7 +1754,14 @@ fn build_window(
         dressing_provider,
         dressing_class,
         dressing_queued: Cell::new(false),
-        zoom_delta: Cell::new(0.0),
+        scarf: Cell::new(Scarf::Normal),
+        primary_button: primary_button.clone(),
+        profiles_button: profiles_button.clone(),
+        find_revealer: find_revealer.clone(),
+        find_entry: find_entry.clone(),
+        find_match_case: find_match_case.clone(),
+        find_whole_words: find_whole_words.clone(),
+        find_use_regex: find_use_regex.clone(),
         save_session,
         save_pending: Cell::new(false),
         // GTK may move focus to the first pane while a new window is being
@@ -1459,6 +1772,64 @@ fn build_window(
 
     install_actions(&state);
     install_window_handlers(&state);
+    state.update_copy_action();
+    {
+        let weak = Rc::downgrade(&state);
+        find_entry.connect_search_changed(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.update_find(1);
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        let key_controller = gtk::EventControllerKey::new();
+        key_controller.connect_key_pressed(move |_, keyval, _code, mods| {
+            let Some(state) = weak.upgrade() else {
+                return glib::Propagation::Proceed;
+            };
+            match keyval {
+                gtk::gdk::Key::Escape => {
+                    state.dismiss_find();
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                    if mods.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                        state.update_find(-1);
+                    } else {
+                        state.update_find(1);
+                    }
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        find_entry.add_controller(key_controller);
+        let weak = Rc::downgrade(&state);
+        find_next.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.update_find(1);
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        find_prev.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.update_find(-1);
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        find_close.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.dismiss_find();
+            }
+        });
+        for toggle in [&find_match_case, &find_whole_words, &find_use_regex] {
+            let weak = Rc::downgrade(&state);
+            toggle.connect_toggled(move |_| {
+                if let Some(state) = weak.upgrade() {
+                    state.update_find(0);
+                }
+            });
+        }
+    }
     {
         let weak = Rc::downgrade(&state);
         profiles_button.connect_clicked(move |button| {
@@ -1469,6 +1840,18 @@ fn build_window(
     }
     state.apply_settings_to_all();
     WINDOWS.with(|windows| windows.borrow_mut().push(state.clone()));
+    {
+        // Superuser/remote scarf polling; stops when the window state
+        // is gone (destroy handler drops it from WINDOWS).
+        let weak = Rc::downgrade(&state);
+        glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+            let Some(state) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            state.update_scarf();
+            glib::ControlFlow::Continue
+        });
+    }
     let weak = Rc::downgrade(&state);
     state.window.connect_destroy(move |_| {
         if let Some(state) = weak.upgrade() {
@@ -1606,6 +1989,10 @@ fn present_preferences(state: &Rc<WindowState>, page: Option<&str>) {
     let weak = Rc::downgrade(state);
     let shared = state.shared.clone();
     let on_change: Rc<dyn Fn()> = Rc::new(move || {
+        if let Some(state) = weak.upgrade() {
+            // Shortcut edits/imports take effect immediately.
+            install_accelerators(&state.app, &state.shared);
+        }
         // Apply Installed Ptyxis Theme asks every pane in every window to
         // switch to the imported default profile.
         if let Some(uuid) = shared.take_pending_profile() {
@@ -1762,16 +2149,99 @@ fn install_actions(state: &Rc<WindowState>) {
             }
         }),
         action("zoom-in", weak.clone(), |state| {
-            state.zoom_delta.set((state.zoom_delta.get() + 1.0).min(22.0));
-            state.apply_font_to_all();
+            state.zoom_selected_tab(1);
         }),
         action("zoom-out", weak.clone(), |state| {
-            state.zoom_delta.set((state.zoom_delta.get() - 1.0).max(-4.0));
-            state.apply_font_to_all();
+            state.zoom_selected_tab(-1);
         }),
         action("zoom-reset", weak.clone(), |state| {
-            state.zoom_delta.set(0.0);
-            state.apply_font_to_all();
+            if let Some(tab) = state.selected_tab() {
+                state.set_tab_zoom(&tab, 0);
+            }
+        }),
+        action("search", weak.clone(), |state| {
+            state.present_find();
+        }),
+        action("select-none", weak.clone(), |state| {
+            if let Some(terminal) = state.focused_terminal() {
+                terminal.unselect_all();
+            }
+        }),
+        action("reset", weak.clone(), |state| {
+            if let Some(terminal) = state.focused_terminal() {
+                terminal.reset(true, false);
+            }
+        }),
+        action("reset-and-clear", weak.clone(), |state| {
+            if let Some(terminal) = state.focused_terminal() {
+                terminal.reset(true, true);
+            }
+        }),
+        action("move-previous-tab", weak.clone(), |state| {
+            let n = state.tab_view.n_pages();
+            if n > 1 {
+                if let Some(page) = state.tab_view.selected_page() {
+                    let pos = (state.tab_view.page_position(&page) - 1).rem_euclid(n);
+                    state.tab_view.set_selected_page(&state.tab_view.nth_page(pos));
+                }
+            }
+        }),
+        action("move-next-tab", weak.clone(), |state| {
+            let n = state.tab_view.n_pages();
+            if n > 1 {
+                if let Some(page) = state.tab_view.selected_page() {
+                    let pos = (state.tab_view.page_position(&page) + 1).rem_euclid(n);
+                    state.tab_view.set_selected_page(&state.tab_view.nth_page(pos));
+                }
+            }
+        }),
+        action("move-tab-left", weak.clone(), |state| {
+            if let Some(page) = state.tab_view.selected_page() {
+                let pos = state.tab_view.page_position(&page);
+                if pos > 0 {
+                    state.tab_view.reorder_page(&page, pos - 1);
+                }
+            }
+        }),
+        action("move-tab-right", weak.clone(), |state| {
+            if let Some(page) = state.tab_view.selected_page() {
+                let pos = state.tab_view.page_position(&page);
+                if pos + 1 < state.tab_view.n_pages() {
+                    state.tab_view.reorder_page(&page, pos + 1);
+                }
+            }
+        }),
+        action("close-other-tabs", weak.clone(), |state| {
+            let selected = state.tab_view.selected_page();
+            let pages: Vec<adw::TabPage> = (0..state.tab_view.n_pages())
+                .map(|index| state.tab_view.nth_page(index))
+                .filter(|page| Some(page) != selected.as_ref())
+                .collect();
+            for page in pages {
+                state.tab_view.close_page(&page);
+            }
+        }),
+        action("focus-tab-last", weak.clone(), |state| {
+            let n = state.tab_view.n_pages();
+            if n > 0 {
+                state.tab_view.set_selected_page(&state.tab_view.nth_page(n - 1));
+            }
+        }),
+        action("show-keyboard-shortcuts", weak.clone(), |state| {
+            present_preferences(state, Some("shortcuts"));
+        }),
+        action("primary-menu", weak.clone(), |state| {
+            state.primary_button.popup();
+        }),
+        action("tab-menu", weak.clone(), |state| {
+            state.profiles_button.emit_clicked();
+        }),
+        action("popup-menu", weak.clone(), |state| {
+            if let Some(terminal) = state.focused_terminal() {
+                let x = terminal.width() as f64 / 2.0;
+                let y = terminal.height() as f64 / 2.0;
+                WindowState::show_context_menu(&terminal, x, y);
+            }
         }),
         action("preferences", weak.clone(), |state| {
             present_preferences(state, None);
@@ -1797,6 +2267,23 @@ fn install_actions(state: &Rc<WindowState>) {
         }),
     ]);
 
+    for index in 0..10 {
+        let weak = Rc::downgrade(state);
+        let name = format!("focus-tab-{}", index + 1);
+        state
+            .window
+            .add_action_entries([gio::ActionEntry::builder(&name)
+                .activate(move |_, _, _| {
+                    if let Some(state) = weak.upgrade() {
+                        if index < state.tab_view.n_pages() {
+                            state
+                                .tab_view
+                                .set_selected_page(&state.tab_view.nth_page(index));
+                        }
+                    }
+                })
+                .build()]);
+    }
     let weak = Rc::downgrade(state);
     state
         .window
@@ -1858,6 +2345,7 @@ fn install_window_handlers(state: &Rc<WindowState>) {
     let weak = Rc::downgrade(state);
     state.tab_view.connect_selected_page_notify(move |_| {
         if let Some(state) = weak.upgrade() {
+            state.update_copy_action();
             state.update_window_title();
             state.queue_dressing_update();
             if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
@@ -1908,33 +2396,65 @@ fn install_window_handlers(state: &Rc<WindowState>) {
     });
 }
 
-fn install_accelerators(app: &adw::Application) {
-    // Preserve upstream Ptyxis defaults where Phase 1 implements the action.
-    // Split-pane actions are new; Ctrl+Shift combinations avoid taking over
-    // ordinary shell editing keys such as Ctrl+C, Ctrl+D, and Ctrl+W.
-    let accels: &[(&str, &[&str])] = &[
-        ("win.new-tab", &["<Ctrl><Shift>t"]),
-        ("win.new-window", &["<Ctrl><Shift>n"]),
-        ("win.close-tab", &["<Ctrl><Shift>w"]),
-        ("win.close-window", &["<Ctrl><Shift>q"]),
-        ("win.copy", &["<Ctrl><Shift>c"]),
-        ("win.paste", &["<Ctrl><Shift>v"]),
-        ("win.select-all", &["<Ctrl><Shift>a"]),
-        ("win.split-right", &["<Ctrl><Shift>d"]),
-        ("win.split-down", &["<Ctrl><Shift>e"]),
-        ("win.close-pane", &["<Ctrl><Shift>x"]),
-        ("win.focus-next-pane", &["<Ctrl><Alt>Tab"]),
-        ("win.focus-previous-pane", &["<Ctrl><Alt><Shift>Tab"]),
-        ("win.equalize-panes", &["<Ctrl><Shift>0"]),
-        ("win.toggle-maximize-pane", &["<Ctrl><Shift>Return"]),
-        ("win.zoom-in", &["<Ctrl>plus", "<Ctrl>equal"]),
-        ("win.zoom-out", &["<Ctrl>minus"]),
-        ("win.zoom-reset", &["<Ctrl>0"]),
-        ("win.toggle-fullscreen", &["F11"]),
-        ("win.preferences", &["<Ctrl>comma"]),
+/// Bind every implemented action from the Shortcuts settings (upstream
+/// keys/defaults, user edits and imported upstream values included).
+/// Keys whose action is not implemented yet (tab-overview, detach-tab,
+/// set-title, undo-close-tab) keep their stored value but bind nothing.
+/// An empty accelerator unbinds. Re-run after any shortcut change.
+fn install_accelerators(app: &adw::Application, shared: &SharedState) {
+    const BINDINGS: &[(&str, &str)] = &[
+        ("copy-clipboard", "win.copy"),
+        ("paste-clipboard", "win.paste"),
+        ("new-tab", "win.new-tab"),
+        ("new-window", "win.new-window"),
+        ("preferences", "win.preferences"),
+        ("show-keyboard-shortcuts", "win.show-keyboard-shortcuts"),
+        ("zoom-out", "win.zoom-out"),
+        ("zoom-one", "win.zoom-reset"),
+        ("zoom-in", "win.zoom-in"),
+        ("toggle-fullscreen", "win.toggle-fullscreen"),
+        ("reset", "win.reset"),
+        ("reset-and-clear", "win.reset-and-clear"),
+        ("search", "win.search"),
+        ("select-all", "win.select-all"),
+        ("select-none", "win.select-none"),
+        ("popup-menu", "win.popup-menu"),
+        ("primary-menu", "win.primary-menu"),
+        ("tab-menu", "win.tab-menu"),
+        ("move-previous-tab", "win.move-previous-tab"),
+        ("move-next-tab", "win.move-next-tab"),
+        ("move-tab-left", "win.move-tab-left"),
+        ("move-tab-right", "win.move-tab-right"),
+        ("close-tab", "win.close-tab"),
+        ("close-other-tabs", "win.close-other-tabs"),
+        ("close-window", "win.close-window"),
+        ("focus-tab-1", "win.focus-tab-1"),
+        ("focus-tab-2", "win.focus-tab-2"),
+        ("focus-tab-3", "win.focus-tab-3"),
+        ("focus-tab-4", "win.focus-tab-4"),
+        ("focus-tab-5", "win.focus-tab-5"),
+        ("focus-tab-6", "win.focus-tab-6"),
+        ("focus-tab-7", "win.focus-tab-7"),
+        ("focus-tab-8", "win.focus-tab-8"),
+        ("focus-tab-9", "win.focus-tab-9"),
+        ("focus-tab-10", "win.focus-tab-10"),
+        ("focus-tab-last", "win.focus-tab-last"),
+        ("split-right", "win.split-right"),
+        ("split-down", "win.split-down"),
+        ("close-pane", "win.close-pane"),
+        ("focus-next-pane", "win.focus-next-pane"),
+        ("focus-previous-pane", "win.focus-previous-pane"),
+        ("equalize-panes", "win.equalize-panes"),
+        ("toggle-maximize-pane", "win.toggle-maximize-pane"),
     ];
-    for (action, shortcuts) in accels {
-        app.set_accels_for_action(action, shortcuts);
+    let settings = shared.settings.borrow();
+    for (key, action) in BINDINGS {
+        let accelerator = settings.shortcut(key);
+        if accelerator.trim().is_empty() {
+            app.set_accels_for_action(action, &[]);
+        } else {
+            app.set_accels_for_action(action, &[accelerator]);
+        }
     }
 }
 
@@ -2135,13 +2655,33 @@ fn main() -> glib::ExitCode {
         // Keep the Settings object alive for the process lifetime.
         std::mem::forget(app_settings);
     }
+    {
+        // A CLI apply/import while the GUI runs also rewrites shortcuts;
+        // reload and rebind live. The app object exists by the time any
+        // external change can arrive, so look it up through the windows.
+        let shortcuts_settings = shared.settings.borrow().shortcuts_settings();
+        let shared_watch = shared.clone();
+        shortcuts_settings.connect_changed(None, move |_, _| {
+            if let Ok(reloaded) = AppSettings::load() {
+                // Only shortcuts are reloaded here; the default-profile
+                // watcher above owns profile switching.
+                let shortcuts = reloaded.shortcuts.clone();
+                shared_watch.settings.borrow_mut().shortcuts = shortcuts;
+            }
+            let windows: Vec<Rc<WindowState>> = WINDOWS.with(|windows| windows.borrow().clone());
+            if let Some(window) = windows.first() {
+                install_accelerators(&window.app, &shared_watch);
+            }
+        });
+        std::mem::forget(shortcuts_settings);
+    }
     let options = Rc::new(options);
     let mut builder = adw::Application::builder().application_id(APP_ID);
     if options.standalone {
         builder = builder.flags(gio::ApplicationFlags::NON_UNIQUE);
     }
     let app = builder.build();
-    install_accelerators(&app);
+    install_accelerators(&app, &shared);
 
     let first_activation = Rc::new(Cell::new(true));
     app.connect_activate(move |app| {

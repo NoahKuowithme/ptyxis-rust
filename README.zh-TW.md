@@ -86,7 +86,7 @@ header／分頁列與 terminal 背景同為 palette 色）：
   一次；header／分頁列使用 titlebar 色（palette 有 `Titlebar*`／
   `SelectedTab*` 用之，缺值時照上游等效 shade/mix 公式衍生）。Popover、
   banner、visual bell keyframes、accent（`UseSystemAccent=false` 時
-  Color4 mix background；system accent 不覆寫）、superuser/remote scarf
+  Color4 mix background；system accent 不覆寫）、superuser/remote scarf（前景程序追蹤：sudo/SSH 執行中標題列與 tab bar 反紅/變色，結束回復）
   色同理衍生。opacity < 1 加 `transparent-background` class；開啟 blur
   且 GTK 4.24+ 時加 `backdrop-filter: blur(24px)`（是否真的模糊由
   compositor 決定）。切換 pane／tab／profile／palette／interface style／
@@ -162,9 +162,16 @@ script。執行期相依（GTK4、libadwaita、VTE、GLib）在組包時以
 
 ## 鍵盤快捷鍵
 
-已實作的動作保留 Ptyxis 原有預設快捷鍵。分割窗格的快捷鍵是新增的，
-使用 Ctrl+Shift 組合，讓 Ctrl+C、Ctrl+D、Ctrl+W 等一般 shell 按鍵仍可
-供終端機內的程式使用。
+快捷鍵採用原版 Ptyxis 的鍵名與預設，可在 Preferences → Shortcuts 完整
+自訂（點選列、按下新鍵，Esc 取消、Backspace 清除，衝突會清除另一綁定）。
+`--apply-ptyxis-theme` 與 `--import-ptyxis-profiles` 也會匯入你在原版
+Ptyxis 自訂的快捷鍵，Ctrl+C 複製／Ctrl+V 貼上／Ctrl+F 搜尋等規則照單
+全收。複製語意照原版：有選取時複製、無選取時按鍵送進 shell（Ctrl+C
+仍可中斷）。啟用「Ctrl-scroll Zoom」（原版預設）時 Ctrl+滾輪縮放目前
+分頁，zoom level 為原版 -14..+14（倍率 1.2^(level/2)）、每分頁獨立，
+新分頁繼承目前分頁的 zoom。搜尋（預設 Ctrl+Shift+F）開啟 find bar，
+含上一個／下一個、Match Case、Whole Words、Regex。分割窗格快捷鍵為
+新增，使用 Ctrl+Shift 組合。
 
 | 動作 | 快捷鍵 |
 |---|---|
@@ -180,11 +187,12 @@ script。執行期相依（GTK4、libadwaita、VTE、GLib）在組包時以
 | 關閉窗格 | Ctrl+Shift+X |
 | 聚焦下一個窗格 | Ctrl+Alt+Tab |
 | 聚焦上一個窗格 | Ctrl+Alt+Shift+Tab |
-| 均分窗格 | Ctrl+Shift+0 |
+| 等分窗格 | Ctrl+Shift+0 |
 | 最大化／還原窗格 | Ctrl+Shift+Enter |
-| 放大／縮小／重設縮放 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 |
+| 放大／縮小／重設縮放 | Ctrl+Plus / Ctrl+Minus / Ctrl+0、Ctrl+滾輪 |
+| 搜尋 | Ctrl+Shift+F |
 | 全螢幕 | F11 |
-| Preferences | Ctrl+comma |
+| 偏好設定 | Ctrl+comma |
 
 AdwTabView 內建的分頁導覽快捷鍵同樣可以使用。
 
@@ -193,7 +201,10 @@ AdwTabView 內建的分頁導覽快捷鍵同樣可以使用。
 光靠 Rust 不會讓 GTK/VTE 終端機變快：GTK、libadwaita、VTE、字型、
 捲動緩衝與 GPU 資源才是主要成本。因此第一期避免在未聚焦窗格輪詢、
 共用視窗層級的字型／色彩狀態、延後非核心功能、在關閉時釋放窗格／分頁
-參照，並在關閉後排程延遲的 `malloc_trim`。捲動緩衝維持上游預設的
+參照，並在關閉後排程延遲的 `malloc_trim`。完整 palette catalog（自
+原版 binary 讀入的數百個 palette）在 selector／Preferences 關閉後卸載，
+只保留使用中的 palette；Preferences 視窗樹關閉時真正釋放。Release
+build 使用 fat LTO 與 panic=abort，縮小常駐 text/unwind 頁面。捲動緩衝維持上游預設的
 10,000 行，不以縮減它來美化記憶體數字。
 
 在 Xvfb 下執行 smoke／相對 benchmark：

@@ -1,6 +1,6 @@
 # QA matrix / 功能矩陣
 
-Version 0.2.6, run 2026-12-30 in the VM (Ubuntu 24.04, GTK 4.14,
+Version 0.2.7, run 2026-12-30 in the VM (Ubuntu 24.04, GTK 4.14,
 libadwaita 1.5, VTE 0.76, Xvfb 1280x800 + D-Bus session).
 
 Reproduce:
@@ -16,7 +16,7 @@ DISPLAY=:99 dbus-run-session -- python3 scripts/qa-matrix.py target/release/ptyx
 isolated HOME/XDG and asserts on session.json, exit codes, window
 count, and screenshot pixels. Areas better covered deterministically
 (profile store, palette parser/catalog, import/apply semantics,
-dressing color math) are asserted by `cargo test` (50 tests) and
+dressing color math) are asserted by `cargo test` (51 tests) and
 mapped below.
 
 | # | Area | Result | Evidence |
@@ -28,13 +28,14 @@ mapped below.
 | 5 | Profiles: CRUD/default/per-pane switch/new tab with profile/delete-in-use reassign/keep at least one/live-apply spot checks | PASS | profile unit tests (delete default promotes, last kept, sanitize, corrupt recovery); settings GSettings round-trip; GUI switch exercised in earlier phases |
 | 6 | Palettes: selector search/Primary/Show all/apply, import ok/duplicate/bad, user dir, installed GResource priority, light/dark face | PASS | qa-matrix 6.3/6.4/6.5; palette+installed unit tests (parser, catalog priority user>installed>builtin, ELF/GResource extraction, fake installed binary) |
 | 7 | Import/Apply theme: merged/copied/skipped/idempotent, apply palette/opacity/font/interface, failure changes nothing, GUI button | PASS | settings unit tests (merge into pristine, copied+idempotent, apply merges/selects default with opacity 0.9 + custom font asserted, unresolvable palette changes nothing); qa-matrix 7.1/7.2/7.4/7.5 realistic fake upstream (objcopy `.gresource.ptyxis` section + fake schema/keyfile: discovery, apply, idempotent, same-UUID nord-collision default+session switch), 7.3 failure path; installed unit tests (section prefix matching, multi-section, stripped-header magic-scan fallback, bad magic) |
-| 8 | Preferences: three pages (General/Appearance/Profiles, upstream-style grouping, advanced profile options in an expander), controls live+persist spot checks, Import Profiles no crash | PASS | qa-matrix 8.1/1.6; screenshot docs/assets/phase2.6-preferences.png; general settings round-trip unit test; import crash path covered since 0.2.1 |
+| 8 | Preferences: four pages (General/Appearance/Profiles/Shortcuts), controls live+persist spot checks, Import Profiles no crash, Shortcuts capture/clear/conflict | PASS | qa-matrix 8.1/1.6; screenshot docs/assets/phase2.6-preferences.png; shortcut import unit test; capture dialog exercised manually in VM |
 | 9 | Dressing: focused/backdrop header pixel (backdrop must not be white), opacity 1/0.85/0.5, transparent/blur class, selected tab, live switching, multi-window independence | PASS | qa-matrix 9.1 backdrop pixel srgb(35,35,39); dressing unit tests (css_mix backdrop regression, opacity boundaries, alpha-once, derived colors, old-GTK gates) |
-| 10 | Copy/paste/select-all, zoom, fullscreen, main shortcuts one by one | PASS | qa-matrix 10.1/10.2/10.3 + tab/split/pane/preferences/window shortcuts above |
+| 10 | Imported shortcuts (Ctrl+A/C/V/F/Q, Ctrl+plus/underscore), Ctrl+scroll zoom, Ctrl+C SIGINT with no selection, find bar open/search/Esc, fullscreen | PASS | qa-matrix 10.1/10.2/10.3/10.5/10.6/10.7 (pixel-diff + SIGINT marker file); 7.6 upstream shortcut import assertion |
+| 13 | Idle PSS recorded | PASS | qa-matrix 13.1: Pss 123159 kB in Xvfb (Mesa llvmpipe dominates; not comparable to real-device PSS). Same-condition VM audit: Preferences close now releases immediately (trim 1s) instead of staying resident; palette catalog unloads after selector/apply, keeping only the in-use palette; fat LTO + panic=abort shrank the binary 1,200,504 -> 1,125,808 bytes |
 | 11 | Multi-window independence, closing one keeps the other | PASS | qa-matrix 11.1/11.2 |
 | 12 | Warnings: baseline/AdwTabBox/panic/CSS parser counts | PASS | qa-matrix 12: all zero across the whole run |
 
-Summary: qa-matrix 33 PASS / 0 FAIL / 2 UNVERIFIED; cargo test 50/50.
+Summary: qa-matrix 38 PASS / 0 FAIL / 2 UNVERIFIED; cargo test 51/51.
 
 ## Unverified in this VM
 

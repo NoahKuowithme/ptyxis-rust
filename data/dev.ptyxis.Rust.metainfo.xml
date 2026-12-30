@@ -60,6 +60,16 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.8" date="2026-12-31">
+      <description>
+        <p>Headerbar and tab bar now turn the palette superuser color while sudo (or a root child) runs in the focused pane, and the remote color during SSH, matching upstream foreground-process tracking.</p>
+      </description>
+    </release>
+    <release version="0.2.7" date="2026-12-30">
+      <description>
+        <p>Customizable and importable keyboard shortcuts with a Preferences Shortcuts page, Ctrl+scroll zoom, a find bar, upstream Ctrl+C semantics, lower memory residency, and a fix for close-pane leaving the remaining pane dead.</p>
+      </description>
+    </release>
     <release version="0.2.6" date="2026-12-30">
       <description>
         <p>Applying the installed Ptyxis theme now reliably switches the default profile, saved session, and live panes to the applied profile, even when a customized profile already uses the upstream UUID.</p>

@@ -24,6 +24,10 @@ pub struct SharedState {
     /// Profile UUID the window should switch every pane to on the next
     /// change notification (set by Apply Installed Ptyxis Theme).
     pub pending_profile: Rc<RefCell<Option<String>>>,
+    /// The one non-built-in palette currently in use, kept after the full
+    /// catalog is unloaded so idle memory does not carry hundreds of
+    /// parsed palettes just to paint the focused profile.
+    palette_cache: Rc<RefCell<Option<Palette>>>,
 }
 
 impl SharedState {
@@ -32,6 +36,7 @@ impl SharedState {
             settings: Rc::new(RefCell::new(settings)),
             catalog: Rc::new(RefCell::new(PaletteCatalog::new())),
             pending_profile: Rc::new(RefCell::new(None)),
+            palette_cache: Rc::new(RefCell::new(None)),
         }
     }
 
@@ -59,19 +64,42 @@ impl SharedState {
     }
 
     pub fn palette(&self, id: &str) -> Palette {
-        let cached = self.catalog.borrow().get(id).cloned();
-        if let Some(palette) = cached {
+        if let Some(palette) = self.palette_cache.borrow().as_ref() {
+            if palette.id.eq_ignore_ascii_case(id) {
+                return palette.clone();
+            }
+        }
+        if let Some(palette) = self.catalog.borrow().get(id).cloned() {
+            if palette.origin != ptyxis_rust::palette::PaletteOrigin::BuiltIn {
+                *self.palette_cache.borrow_mut() = Some(palette.clone());
+            }
             return palette;
         }
         // A profile may reference a user/installed palette. Load the catalog
-        // once on demand; normal startup with a built-in palette stays lazy.
+        // on demand, keep only the palette in use, then unload the rest:
+        // normal startup stays lazy and idle memory stays flat.
         self.ensure_palettes_loaded();
         let loaded = self.catalog.borrow().get(id).cloned();
+        self.release_palettes();
         if let Some(palette) = loaded {
+            *self.palette_cache.borrow_mut() = Some(palette.clone());
             return palette;
         }
         let fallback = self.catalog.borrow().get("gnome").cloned();
         fallback.expect("built-in GNOME palette")
+    }
+
+    /// Unload the full palette catalog (selector/Preferences closed or a
+    /// single palette extracted) and return the heap pages shortly after,
+    /// off any input path.
+    pub fn release_palettes(&self) {
+        let was_loaded = self.catalog.borrow().is_loaded();
+        if was_loaded {
+            self.catalog.borrow_mut().unload();
+            gtk::glib::timeout_add_seconds_local_once(1, || unsafe {
+                libc::malloc_trim(0);
+            });
+        }
     }
 }
 
@@ -363,6 +391,15 @@ fn present_palette_selector(
         let rebuild = rebuild.clone();
         show_all.connect_toggled(move |_| rebuild());
     }
+    {
+        let shared = shared.clone();
+        window.connect_close_request(move |_| {
+            // The full catalog was only needed to pick from; drop it so
+            // hundreds of parsed palettes do not stay resident.
+            shared.release_palettes();
+            gtk::glib::Propagation::Proceed
+        });
+    }
     window.present();
     search.grab_focus();
 }
@@ -418,6 +455,246 @@ fn import_palette_dialog(
             }
         }
     });
+}
+
+/// Human-readable accelerator label, e.g. `<ctrl><shift>t` -> "Ctrl+Shift+T".
+fn accel_label(accelerator: &str) -> String {
+    if accelerator.trim().is_empty() {
+        return "Disabled".to_string();
+    }
+    match gtk::accelerator_parse(accelerator) {
+        Some((key, mods)) => gtk::accelerator_get_label(key, mods).to_string(),
+        None => accelerator.to_string(),
+    }
+}
+
+fn capture_shortcut(
+    parent: &adw::PreferencesWindow,
+    shared: SharedState,
+    key: String,
+    title: String,
+    on_change: ChangeCallback,
+    refresh_labels: ChangeCallback,
+) {
+    let window = adw::Window::builder()
+        .title("Set Shortcut")
+        .transient_for(parent)
+        .modal(true)
+        .default_width(360)
+        .default_height(160)
+        .build();
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    content.set_margin_top(24);
+    content.set_margin_bottom(24);
+    content.set_margin_start(24);
+    content.set_margin_end(24);
+    content.set_valign(gtk::Align::Center);
+    let heading = gtk::Label::new(Some(&format!("Press a shortcut for {title}")));
+    heading.add_css_class("title-3");
+    heading.set_wrap(true);
+    content.append(&heading);
+    let hint = gtk::Label::new(Some("Esc to cancel · Backspace to clear"));
+    hint.add_css_class("dim-label");
+    content.append(&hint);
+    window.set_content(Some(&content));
+
+    let controller = gtk::EventControllerKey::new();
+    let window_weak = window.downgrade();
+    controller.connect_key_pressed(move |_, keyval, _code, mods| {
+        let close = |window_weak: &gtk::glib::WeakRef<adw::Window>| {
+            if let Some(window) = window_weak.upgrade() {
+                window.close();
+            }
+        };
+        match keyval {
+            gtk::gdk::Key::Escape => {
+                close(&window_weak);
+                return gtk::glib::Propagation::Stop;
+            }
+            gtk::gdk::Key::BackSpace => {
+                shared.settings.borrow_mut().set_shortcut(&key, "");
+                on_change();
+                refresh_labels();
+                close(&window_weak);
+                return gtk::glib::Propagation::Stop;
+            }
+            // Modifier-only presses are not shortcuts yet.
+            gtk::gdk::Key::Control_L
+            | gtk::gdk::Key::Control_R
+            | gtk::gdk::Key::Shift_L
+            | gtk::gdk::Key::Shift_R
+            | gtk::gdk::Key::Alt_L
+            | gtk::gdk::Key::Alt_R
+            | gtk::gdk::Key::Super_L
+            | gtk::gdk::Key::Super_R
+            | gtk::gdk::Key::Meta_L
+            | gtk::gdk::Key::Meta_R => return gtk::glib::Propagation::Stop,
+            _ => {}
+        }
+        let mods = mods
+            & (gtk::gdk::ModifierType::CONTROL_MASK
+                | gtk::gdk::ModifierType::SHIFT_MASK
+                | gtk::gdk::ModifierType::ALT_MASK
+                | gtk::gdk::ModifierType::SUPER_MASK);
+        let accelerator = gtk::accelerator_name(keyval, mods).to_string();
+        if accelerator.is_empty() {
+            return gtk::glib::Propagation::Stop;
+        }
+        // Conflict: another action already owns this accelerator. Clear
+        // the other binding (and say so via its row turning Disabled)
+        // instead of leaving two actions fighting over one key.
+        {
+            let mut settings = shared.settings.borrow_mut();
+            let conflicts: Vec<String> = settings
+                .shortcuts
+                .iter()
+                .filter(|(other, value)| *other != &key && *value == &accelerator)
+                .map(|(other, _)| other.clone())
+                .collect();
+            for other in conflicts {
+                settings.set_shortcut(&other, "");
+            }
+            settings.set_shortcut(&key, &accelerator);
+        }
+        on_change();
+        refresh_labels();
+        close(&window_weak);
+        gtk::glib::Propagation::Stop
+    });
+    window.add_controller(controller);
+    window.present();
+}
+
+fn shortcuts_page(
+    parent: &adw::PreferencesWindow,
+    shared: &SharedState,
+    on_change: &ChangeCallback,
+) -> adw::PreferencesPage {
+    use ptyxis_rust::settings::SHORTCUT_KEYS;
+    let page = adw::PreferencesPage::builder()
+        .name("shortcuts")
+        .title("Shortcuts")
+        .icon_name("preferences-desktop-keyboard-shortcuts-symbolic")
+        .build();
+
+    // (key, suffix label) pairs so labels refresh in place after capture.
+    let labels: Rc<RefCell<Vec<(String, gtk::Label)>>> = Rc::new(RefCell::new(Vec::new()));
+    let refresh_labels: ChangeCallback = {
+        let shared = shared.clone();
+        let labels = labels.clone();
+        Rc::new(move || {
+            let settings = shared.settings.borrow();
+            for (key, label) in labels.borrow().iter() {
+                label.set_text(&accel_label(settings.shortcut(key)));
+            }
+        })
+    };
+
+    let groups: &[(&str, &[&str])] = &[
+        (
+            "Terminal",
+            &[
+                "copy-clipboard",
+                "paste-clipboard",
+                "select-all",
+                "select-none",
+                "search",
+                "reset",
+                "reset-and-clear",
+                "popup-menu",
+            ],
+        ),
+        (
+            "Tabs and Windows",
+            &[
+                "new-tab",
+                "new-window",
+                "close-tab",
+                "close-other-tabs",
+                "close-window",
+                "detach-tab",
+                "tab-overview",
+                "tab-menu",
+                "primary-menu",
+                "move-previous-tab",
+                "move-next-tab",
+                "move-tab-left",
+                "move-tab-right",
+                "focus-tab-1",
+                "focus-tab-2",
+                "focus-tab-3",
+                "focus-tab-4",
+                "focus-tab-5",
+                "focus-tab-6",
+                "focus-tab-7",
+                "focus-tab-8",
+                "focus-tab-9",
+                "focus-tab-10",
+                "focus-tab-last",
+                "undo-close-tab",
+                "set-title",
+            ],
+        ),
+        (
+            "View",
+            &[
+                "zoom-in",
+                "zoom-out",
+                "zoom-one",
+                "toggle-fullscreen",
+                "preferences",
+                "show-keyboard-shortcuts",
+            ],
+        ),
+        (
+            "Split Panes",
+            &[
+                "split-right",
+                "split-down",
+                "close-pane",
+                "focus-next-pane",
+                "focus-previous-pane",
+                "equalize-panes",
+                "toggle-maximize-pane",
+            ],
+        ),
+    ];
+    for (group_title, keys) in groups {
+        let group = adw::PreferencesGroup::builder().title(*group_title).build();
+        for key in *keys {
+            let Some((_, title, _)) = SHORTCUT_KEYS.iter().find(|(known, _, _)| known == key)
+            else {
+                continue;
+            };
+            let row = adw::ActionRow::builder()
+                .title(*title)
+                .activatable(true)
+                .build();
+            let label = gtk::Label::new(Some(&accel_label(shared.settings.borrow().shortcut(key))));
+            label.add_css_class("dim-label");
+            row.add_suffix(&label);
+            labels.borrow_mut().push((key.to_string(), label));
+            let parent = parent.clone();
+            let shared = shared.clone();
+            let on_change = on_change.clone();
+            let refresh_labels = refresh_labels.clone();
+            let key = key.to_string();
+            let title = title.to_string();
+            row.connect_activated(move |_| {
+                capture_shortcut(
+                    &parent,
+                    shared.clone(),
+                    key.clone(),
+                    title.clone(),
+                    on_change.clone(),
+                    refresh_labels.clone(),
+                );
+            });
+            group.add(&row);
+        }
+        page.add(&group);
+    }
+    page
 }
 
 fn general_page(shared: &SharedState, on_change: &ChangeCallback) -> adw::PreferencesPage {
@@ -1352,6 +1629,7 @@ pub fn present_preferences(
     window.add(&general);
     window.add(&appearance);
     window.add(&profiles);
+    window.add(&shortcuts_page(&window, &shared, &on_change));
 
     let appearance_groups_slot: Rc<RefCell<Vec<adw::PreferencesGroup>>> =
         Rc::new(RefCell::new(Vec::new()));
@@ -1511,6 +1789,33 @@ pub fn present_preferences(
     };
     *refresh_appearance_slot.borrow_mut() = Some(actual_refresh_appearance);
 
+    {
+        // Break the refresh-callback Rc cycles on close so the whole
+        // Preferences widget tree is actually freed instead of leaking
+        // until process exit, and drop the palette catalog with it.
+        let shared = shared.clone();
+        let refresh_profiles_slot = refresh_profiles_slot.clone();
+        let refresh_appearance_slot = refresh_appearance_slot.clone();
+        let appearance_groups_slot = appearance_groups_slot.clone();
+        let profiles_groups_slot = profiles_groups_slot.clone();
+        window.connect_close_request(move |_| {
+            let callbacks = (
+                refresh_profiles_slot.borrow_mut().take(),
+                refresh_appearance_slot.borrow_mut().take(),
+            );
+            let groups = (
+                std::mem::take(&mut *appearance_groups_slot.borrow_mut()),
+                std::mem::take(&mut *profiles_groups_slot.borrow_mut()),
+            );
+            drop(callbacks);
+            drop(groups);
+            shared.release_palettes();
+            gtk::glib::timeout_add_seconds_local_once(1, || unsafe {
+                libc::malloc_trim(0);
+            });
+            gtk::glib::Propagation::Proceed
+        });
+    }
     if let Some(page) = initial_page {
         window.set_visible_page_name(page);
     }

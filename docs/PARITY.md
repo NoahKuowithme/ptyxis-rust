@@ -39,9 +39,9 @@
 | Scrollback 10000 行 | 原版有 | done | gschema profile `scrollback-lines` 預設 10000、`limit-scrollback` | 第二期 profile limit/lines 即時套用，含無上限 |
 | Scroll on keystroke / on output | 原版有 | done | gschema profile `scroll-on-keystroke`（預設 true）/`scroll-on-output` | 第二期 profile 開關即時套用 |
 | 捲軸政策（never/system/always） | 原版有 | done | gschema `scrollbar-policy`、`src/ptyxis-preferences-window.ui` | 第二期 General 設定即時套用 |
-| Reset / Reset and Clear | 原版有 | todo | `src/ptyxis-terminal.ui`（`tab.reset`）、gschema shortcuts `reset`/`reset-and-clear` | |
+| Reset / Reset and Clear | 原版有 | done | `src/ptyxis-terminal.ui`（`tab.reset`）、gschema shortcuts `reset`/`reset-and-clear` | |
 | Read-only 模式 | 原版有 | todo | `src/ptyxis-terminal.ui`（`win.tab.read-only`） | |
-| Zoom（in/out/one、Ctrl+scroll 縮放、字型大小增減訊號） | 原版有 | partial | gschema shortcuts `zoom-*`、`enable-zoom-scroll-ctrl`、`src/ptyxis-tab.ui`（`increase/decrease-font-size`） | |
+| Zoom（in/out/one、Ctrl+scroll 縮放、字型大小增減訊號） | 原版有 | done | gschema shortcuts `zoom-*`、`enable-zoom-scroll-ctrl`、`src/ptyxis-tab.ui`（`increase/decrease-font-size`） | |
 | 視窗尺寸 popup（columns×rows overlay、可關閉） | 原版有 | todo | `src/ptyxis-terminal.ui`（`size_revealer`）、gschema `show-window-size`、`NEWS` 52.alpha | |
 | 指標自動隱藏、padding 開關 | 原版有 | partial | `src/ptyxis-terminal.ui`（`pointer-autohide`）、gschema `disable-padding` | 第二期 profile cursor shape/blink 即時套用（上游為全域，Rust 版 per-profile）。0.2.3：VTE padded 7px 6px 3px 6px 對齊上游，disable-padding 即時移除；pointer-autohide todo |
 | 字型（系統等寬 / 自訂字型選擇） | 原版有 | partial | gschema `use-system-font`/`font-name`、`src/ptyxis-preferences-window.ui`（`settings.select-custom-font`） | 第二期：profile font family/size 即時套用（上游為全域設定，Rust 版擴充為 per-profile）。0.2.3：use-system-font 讀 org.gnome.desktop.interface monospace-font-name（family+size，schema 缺失 fallback Monospace 10），不再固定 Monospace family 混搭 profile size；apply-theme 報告顯示實際字型。字型選擇對話框、桌面 monospace 設定變更即時監聽 todo |
@@ -72,9 +72,9 @@
 
 | 功能 | 來源 | 第一期 | 證據 | 備註 |
 |---|---|---|---|---|
-| Find bar（搜尋 scrollback、上/下一個、Enter/Shift+Enter） | 原版有 | todo | `src/ptyxis-find-bar.ui`、`src/ptyxis-find-bar.c`、`src/ptyxis-window.ui`（`find_bar_revealer`） | |
-| 搜尋選項（match case、whole words、regex） | 原版有 | todo | `src/ptyxis-find-bar.ui`（`search_options` popover） | |
-| Search 快捷鍵（Ctrl+Shift+F）與選單入口 | 原版有 | todo | gschema shortcuts `search`、`src/ptyxis-terminal.ui`（`win.search`） | 第一期不綁此鍵，避免與後續衝突需先保留 |
+| Find bar（搜尋 scrollback、上/下一個、Enter/Shift+Enter） | 原版有 | done | `src/ptyxis-find-bar.ui`、`src/ptyxis-find-bar.c`、`src/ptyxis-window.ui`（`find_bar_revealer`） | |
+| 搜尋選項（match case、whole words、regex） | 原版有 | done | `src/ptyxis-find-bar.ui`（`search_options` popover） | |
+| Search 快捷鍵（Ctrl+Shift+F）與選單入口 | 原版有 | done | gschema shortcuts `search`、`src/ptyxis-terminal.ui`（`win.search`） | 第一期不綁此鍵，避免與後續衝突需先保留 |
 
 ## 5. Profiles
 
@@ -105,15 +105,15 @@
 
 | 功能 | 來源 | 第一期 | 證據 | 備註 |
 |---|---|---|---|---|
-| Preferences 對話框（Appearance / Behavior / Shortcuts / Profiles 四頁、可搜尋） | 原版有 | partial | `src/ptyxis-preferences-window.ui`（`search-enabled`）、`src/ptyxis-preferences-window.c` | 第二期 AdwPreferencesWindow 三頁 General/Appearance/Profiles、可搜尋、延遲建立、關閉釋放；Shortcuts 頁 todo |
+| Preferences 對話框（Appearance / Behavior / Shortcuts / Profiles 四頁、可搜尋） | 原版有 | partial | `src/ptyxis-preferences-window.ui`（`search-enabled`）、`src/ptyxis-preferences-window.c` | 第二期 AdwPreferencesWindow 三頁 General/Appearance/Profiles、可搜尋、延遲建立、關閉釋放；Shortcuts 頁已做（0.2.7，錄製/Esc/Backspace 清除/衝突清除） |
 | Appearance：palette、opacity、blur、字型、cell scale、blinking text、cursor | 原版有 | partial | `src/ptyxis-preferences-window.ui` Appearance 頁 | 細項見 §2/§6 |
 | Behavior：new tab position、restore session/window size、a11y、bell、dynamic title、scrollbar、scroll on keystroke/output、scrollback、login shell、preserve directory、exit action、erase binding、CJK width、custom links | 原版有 | partial | `src/ptyxis-preferences-window.ui` Behavior 頁 | 部分項目實際綁 profile 設定（scrollback、login shell 等），全域/ profile 分工需照原版查證 |
 | Set as Default Terminal | 原版有 | todo | `src/ptyxis-preferences-window.ui`（`app.make-default`） | 涉及 portal/桌面整合，機制未逐行盤點 |
-| GSettings 持久化（app / profile / shortcuts 三組 schema） | 原版有 | partial | `src/org.gnome.Ptyxis.gschema.xml.in`、`src/ptyxis-settings.c` | 第二期自有 `dev.ptyxis.Rust` schema（不與原版衝突），build 時以 glib-compile-schemas 編譯並嵌入 binary，啟動時 materialize 到 user cache，`cargo run` 與安裝後皆可載入；shortcuts schema 目前只有 preferences 鍵；session layout 仍自訂 JSON |
+| GSettings 持久化（app / profile / shortcuts 三組 schema） | 原版有 | partial | `src/org.gnome.Ptyxis.gschema.xml.in`、`src/ptyxis-settings.c` | 第二期自有 `dev.ptyxis.Rust` schema（不與原版衝突），build 時以 glib-compile-schemas 編譯並嵌入 binary，啟動時 materialize 到 user cache，`cargo run` 與安裝後皆可載入；shortcuts schema 全表（上游 40 鍵 + split 7 鍵），apply/import 匯入上游自訂值；session layout 仍自訂 JSON |
 
 ## 8. Shortcuts（快捷鍵）
 
-原版快捷鍵全部可自訂、存於 GSettings shortcuts schema（`src/ptyxis-shortcuts.defs` 共 39 個、`src/ptyxis-shortcut-row.ui`、`src/ptyxis-shortcut-accel-dialog.ui`，含重設為預設、見 `NEWS` 50.beta）。第一期只綁固定預設鍵、不做自訂 UI（partial 的共同原因）；下表「第一期」指該動作是否在第一期可用。
+原版快捷鍵全部可自訂、存於 GSettings shortcuts schema（`src/ptyxis-shortcuts.defs` 共 39 個、`src/ptyxis-shortcut-row.ui`、`src/ptyxis-shortcut-accel-dialog.ui`，含重設為預設、見 `NEWS` 50.beta）。0.2.7 起全部綁定讀 Shortcuts 設定即時生效，Preferences Shortcuts 頁可錄製，apply/import 匯入上游自訂值；未實作 action（tab-overview/detach/set-title/undo-close-tab）的鍵值保存不遺失；下表「第一期」指該動作是否在第一期可用。
 
 | 動作 | 原版預設 | 第一期 | 證據 |
 |---|---|---|---|
@@ -127,7 +127,7 @@
 | search | Ctrl+Shift+F | todo | §4 |
 | tab-overview | Ctrl+Shift+O | todo | §9 |
 | preferences / show-keyboard-shortcuts | Ctrl+, / Ctrl+? | partial | §7；show-keyboard-shortcuts 開偏好 Shortcuts 頁 |
-| zoom-in / zoom-out / zoom-one | Ctrl++ / Ctrl+- / Ctrl+0 | partial | Ctrl+scroll todo |
+| zoom-in / zoom-out / zoom-one | Ctrl++ / Ctrl+- / Ctrl+0 | done | per-tab level -14..14、Ctrl+scroll、enable-zoom-scroll-ctrl |
 | toggle-fullscreen | F11 | partial | fullscreen header 收合 todo |
 | reset / reset-and-clear | （未綁） | todo | §2 |
 | popup-menu / primary-menu / tab-menu | Shift+F10 / F10 / Alt+, | partial | 第一期 context menu 以滑鼠右鍵為主；鍵盤入口 todo |
@@ -136,7 +136,7 @@
 | close-other-tabs、undo-close-tab | （未綁）、Ctrl+Shift+Alt+T | todo | undo-close 需保存已關 tab 狀態 |
 | focus-tab-1..10、focus-tab-last | Alt+1..9、Alt+0、（未綁；NEWS 50.beta 另提 Alt+9 為 last，待查證） | todo | gschema 與 NEWS 描述不一致，列入不確定項 |
 | set-title | （未綁） | todo | §1 |
-| 快捷鍵自訂 UI 與持久化 | — | todo | `src/ptyxis-preferences-window.ui` Shortcuts 頁 |
+| 快捷鍵自訂 UI 與持久化 | — | done | `src/ptyxis-preferences-window.ui` Shortcuts 頁 |
 
 ## 9. Tab Overview、Pinned 與 Session
 

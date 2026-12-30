@@ -102,7 +102,7 @@ header/tab strip and terminal background share the palette colors):
   upstream-equivalent shade/mix derivations when absent). Popover,
   banner, visual-bell keyframes, accent (`UseSystemAccent=false` mixes
   Color4 over the background; system accent is never overridden), and
-  superuser/remote scarf colors follow the same derivation. Opacity
+  superuser/remote scarf colors follow the same derivation, and foreground-process tracking denotes sudo/SSH in the headerbar and tab bar like upstream. Opacity
   below 1 adds the `transparent-background` class; with blur enabled the
   window also gets `backdrop-filter: blur(24px)` on GTK 4.24+ (whether
   blur actually happens is up to the compositor). Switching pane, tab,
@@ -185,9 +185,19 @@ dependencies (GTK4, libadwaita, VTE, GLib) are derived with
 
 ## Keyboard shortcuts
 
-Existing Ptyxis defaults are preserved for implemented actions. Split-pane
-shortcuts are new and use Ctrl+Shift combinations so ordinary shell keys such
-as Ctrl+C, Ctrl+D, and Ctrl+W remain available to programs in the terminal.
+Shortcuts use the upstream Ptyxis keys and defaults and are fully
+customizable in Preferences → Shortcuts (click a row, press the new key,
+Esc cancels, Backspace clears; conflicts clear the other binding).
+`--apply-ptyxis-theme` and `--import-ptyxis-profiles` also import the
+shortcuts you customized in the installed Ptyxis, so bindings such as
+Ctrl+C copy / Ctrl+V paste / Ctrl+F search come over as-is. Copy follows
+upstream semantics: with a selection the shortcut copies, without one the
+key reaches the shell (Ctrl+C still interrupts). Ctrl+scroll zooms the
+current tab when "Ctrl-scroll Zoom" is enabled (upstream default), zoom
+levels are upstream's -14..+14 (scale 1.2^(level/2)) per tab, and new
+tabs inherit the active tab's zoom. Search (Ctrl+Shift+F by default)
+opens a find bar with next/previous, Match Case, Whole Words, and Regex.
+Split-pane shortcuts are new and use Ctrl+Shift combinations.
 
 | Action | Shortcut |
 |---|---|
@@ -205,7 +215,8 @@ as Ctrl+C, Ctrl+D, and Ctrl+W remain available to programs in the terminal.
 | Focus previous pane | Ctrl+Alt+Shift+Tab |
 | Equalize panes | Ctrl+Shift+0 |
 | Maximize/restore pane | Ctrl+Shift+Enter |
-| Zoom in/out/reset | Ctrl+Plus / Ctrl+Minus / Ctrl+0 |
+| Zoom in/out/reset | Ctrl+Plus / Ctrl+Minus / Ctrl+0, Ctrl+scroll |
+| Search | Ctrl+Shift+F |
 | Fullscreen | F11 |
 | Preferences | Ctrl+comma |
 
@@ -217,7 +228,11 @@ Rust alone does not make a GTK/VTE terminal faster: GTK, libadwaita, VTE,
 fonts, scrollback, and GPU resources dominate. Phase 1 therefore avoids
 polling in unfocused panes, shares window-level font/color state, defers
 non-core features, releases pane/tab references on close, and schedules a
-delayed `malloc_trim` after closes. Scrollback remains at the upstream
+delayed `malloc_trim` after closes. The full palette catalog (hundreds
+of palettes read from the installed Ptyxis binary) is unloaded after the
+selector/Preferences closes, keeping only the palette in use; the
+Preferences widget tree is freed on close. Release builds use fat LTO
+and panic=abort to shrink resident text/unwind pages. Scrollback remains at the upstream
 10,000-line default rather than being reduced to make memory numbers look
 better.
 

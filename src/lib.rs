@@ -5,6 +5,7 @@ pub mod dressing;
 pub mod installed;
 pub mod layout;
 pub mod palette;
+pub mod process;
 pub mod profile;
 pub mod session;
 pub mod settings;

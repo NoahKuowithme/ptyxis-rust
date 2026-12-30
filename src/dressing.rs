@@ -626,20 +626,32 @@ impl Dressing {
             "window.{class} .visual-bell-flash {{ animation: visual-bell-{class}-{face} 0.3s ease-out; }}\n\
              @keyframes visual-bell-{class}-{face} {{ 50% {{ background-color: {bell_bg}; color: {bell_fg}; }} }}\n"
         ));
-        // Superuser/remote scarves. The classes are applied by process
-        // leader detection; the colors are ready either way.
+        // Superuser/remote scarves, applied by foreground-process
+        // tracking (see process.rs). These rules come after the plain
+        // header/tab/backdrop rules so the scarf wins while focused and
+        // stays visible (dimmed only by the backdrop foreground) when
+        // the window loses focus mid-sudo.
         let su_fg = colors.superuser_foreground.to_css();
         let su_bg = colors.superuser_background.to_css();
         let rm_fg = colors.remote_foreground.to_css();
         let rm_bg = colors.remote_background.to_css();
-        css.push_str(&format!(
-            "window.{class}.superuser headerbar, window.{class}.superuser tabbar \
-             {{ background-color: {su_bg}; color: {su_fg}; }}\n"
-        ));
-        css.push_str(&format!(
-            "window.{class}.remote headerbar, window.{class}.remote tabbar \
-             {{ background-color: {rm_bg}; color: {rm_fg}; }}\n"
-        ));
+        for (scarf, fg, bg) in [("superuser", &su_fg, &su_bg), ("remote", &rm_fg, &rm_bg)] {
+            css.push_str(&format!(
+                "window.{class}.{scarf} headerbar, window.{class}.{scarf} tabbar, \
+                 window.{class}.{scarf}:backdrop headerbar, window.{class}.{scarf}:backdrop tabbar \
+                 {{ background-color: {bg}; color: {fg}; }}\n"
+            ));
+            css.push_str(&format!(
+                "window.{class}.{scarf} headerbar button, window.{class}.{scarf} tabbar button, \
+                 window.{class}.{scarf} tabbar tab, window.{class}.{scarf} tabbar tab:selected \
+                 {{ color: {fg}; }}\n"
+            ));
+            css.push_str(&format!(
+                "window.{class}.{scarf} headerbar button:hover, window.{class}.{scarf} tabbar button:hover, \
+                 window.{class}.{scarf} tabbar tab:selected \
+                 {{ background-color: alpha({fg}, 0.14); }}\n"
+            ));
+        }
         let _ = titlebar_bg;
         css
     }
@@ -857,6 +869,8 @@ Color12=#8080ff\nColor13=#ff80ff\nColor14=#80ffff\nColor15=#ffffff\n";
             "{css}"
         );
         assert!(css.contains("padding: 7px 6px 3px 6px"), "{css}");
+        assert!(css.contains("window.window-dressing-1.superuser headerbar"), "{css}");
+        assert!(css.contains("window.window-dressing-1.remote tabbar"), "{css}");
         assert!(dressing(0.85, true).transparent());
     }
 

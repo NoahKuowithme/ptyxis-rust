@@ -88,7 +88,7 @@ def focus_first():
 def keys(*ks):
     ws = windows()
     if ws:
-        xdotool("windowfocus", "--sync", ws[-1]); time.sleep(0.3)
+        xdotool("windowactivate", "--sync", ws[-1]); time.sleep(0.3)
     for k in ks:
         xdotool("key", k); time.sleep(0.45)
 
@@ -150,6 +150,18 @@ FAKE_SCHEMA = """<?xml version="1.0" encoding="UTF-8"?>
     <key name="bold-is-bright" type="b"><default>true</default></key>
     <key name="custom-links" type="a(ss)"><default>[]</default></key>
   </schema>
+  <schema id="org.gnome.Ptyxis.Shortcuts" path="/org/gnome/Ptyxis/Shortcuts/">
+    <key name="copy-clipboard" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;c'</default></key>
+    <key name="paste-clipboard" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;v'</default></key>
+    <key name="select-all" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;a'</default></key>
+    <key name="search" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;f'</default></key>
+    <key name="close-window" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;q'</default></key>
+    <key name="new-tab" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;t'</default></key>
+    <key name="new-window" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;n'</default></key>
+    <key name="zoom-in" type="s"><default>'&lt;ctrl&gt;plus'</default></key>
+    <key name="zoom-out" type="s"><default>'&lt;ctrl&gt;minus'</default></key>
+    <key name="tab-overview" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;o'</default></key>
+  </schema>
 </schemalist>
 """
 
@@ -195,7 +207,12 @@ def build_fake_upstream(e):
                 f"[dev/ptyxis/Rust]\nprofile-uuids=['{uuid}']\n"
                 f"default-profile-uuid='{uuid}'\n\n"
                 f"[dev/ptyxis/Rust/Profiles/{uuid}]\n"
-                "label='zsh'\npalette='nord'\nopacity=0.9\n")
+                "label='zsh'\npalette='nord'\nopacity=0.9\n\n"
+                "[org/gnome/Ptyxis/Shortcuts]\n"
+                "copy-clipboard='<ctrl>c'\npaste-clipboard='<ctrl>v'\n"
+                "select-all='<ctrl>a'\nsearch='<ctrl>f'\n"
+                "close-window='<ctrl>q'\nzoom-in='<ctrl>plus'\n"
+                "zoom-out='<ctrl>underscore'\n")
     session_dir = os.path.join(e.env["XDG_CONFIG_HOME"], "dev.ptyxis.Rust")
     os.makedirs(session_dir, exist_ok=True)
     with open(os.path.join(session_dir, "session.json"), "w") as f:
@@ -264,6 +281,16 @@ def main():
             record("7.4", "apply installed theme idempotent",
                    r.returncode == 0 and "skipped 1" in r.stdout,
                    r.stdout.strip()[:160])
+            kf = open(os.path.join(e.env["XDG_CONFIG_HOME"], "glib-2.0",
+                                   "settings", "keyfile")).read()
+            record("7.6", "upstream shortcuts imported by apply",
+                   "[dev/ptyxis/Rust/Shortcuts]" in kf
+                   and "copy-clipboard='<ctrl>c'" in kf
+                   and "search='<ctrl>f'" in kf
+                   and "zoom-out='<ctrl>underscore'" in kf
+                   and "close-window='<ctrl>q'" in kf
+                   and "shortcut" in r.stdout,
+                   [l for l in kf.splitlines() if "clipboard" in l or "search=" in l])
 
         # 1/2/3/10 GUI: launch, split, tabs, shortcuts
         p = e.launch()
@@ -280,7 +307,7 @@ def main():
         keys("Escape"); time.sleep(0.5); focus_first()
         keys("ctrl+shift+n"); time.sleep(1.5)
         record("11.1", "new window (Ctrl+Shift+N)", len(windows()) >= 2, f"windows={len(windows())}")
-        keys("ctrl+shift+q"); time.sleep(0.8); focus_first()
+        keys("ctrl+q"); time.sleep(0.8); focus_first()  # imported close-window
         record("11.2", "close second window, first survives", p.poll() is None, f"rc={p.poll()}")
         keys("ctrl+shift+d")   # split right
         keys("ctrl+shift+e")   # split down (nested)
@@ -301,13 +328,57 @@ def main():
         keys("ctrl+shift+x"); time.sleep(0.8)            # close pane
         s = e.session(); n = len(leaves(s["tabs"][0]["root"])) if s else 0
         record("3.5", "close pane", n == 2, f"panes={n}")
-        keys("ctrl+equal", "ctrl+minus", "ctrl+0")       # zoom in/out/reset
-        record("10.2", "zoom shortcuts keep app alive", p.poll() is None, f"rc={p.poll()}")
+        time.sleep(1.5); xdotool("mousemove", "300", "200", "click", "1"); time.sleep(0.6); xdotool("type", "echo hello-qa\n"); time.sleep(1.0)
+        # zoom via imported Ctrl+plus / Ctrl+underscore: text must grow
+        shot0 = os.path.join(e.root, "zoom0.png"); screenshot(shot0)
+        keys("ctrl+plus", "ctrl+plus", "ctrl+plus"); time.sleep(0.8)
+        shot1 = os.path.join(e.root, "zoom1.png"); screenshot(shot1)
+        diff = subprocess.run(["compare", "-metric", "AE", shot0, shot1, "null:"],
+                              capture_output=True, text=True).stderr.strip()
+        keys("ctrl+underscore", "ctrl+underscore", "ctrl+0"); time.sleep(0.5)
+        record("10.2", "zoom Ctrl+plus grows text, Ctrl+underscore/0 reset",
+               p.poll() is None and diff.isdigit() and int(diff) > 500,
+               f"pixel-diff={diff} rc={p.poll()}")
+        # Ctrl+scroll zoom (xdotool button 4 = wheel up with Ctrl held)
+        shot0 = os.path.join(e.root, "scroll0.png"); screenshot(shot0)
+        xdotool("mousemove", "640", "400", "keydown", "ctrl", "click", "4",
+                "click", "4", "click", "4", "keyup", "ctrl")
+        time.sleep(0.8)
+        shot1 = os.path.join(e.root, "scroll1.png"); screenshot(shot1)
+        diff = subprocess.run(["compare", "-metric", "AE", shot0, shot1, "null:"],
+                              capture_output=True, text=True).stderr.strip()
+        keys("ctrl+0"); time.sleep(0.5)
+        record("10.5", "Ctrl+scroll zooms in",
+               p.poll() is None and diff.isdigit() and int(diff) > 500,
+               f"pixel-diff={diff} rc={p.poll()}")
         keys("F11"); time.sleep(0.7); keys("F11"); time.sleep(0.7)
         record("10.3", "fullscreen toggle F11", p.poll() is None, f"rc={p.poll()}")
-        # copy/paste/select-all via shell echo + selection keys (alive + no crash)
-        keys("ctrl+shift+a", "ctrl+shift+c", "ctrl+shift+v")
-        record("10.1", "select-all/copy/paste shortcuts", p.poll() is None, f"rc={p.poll()}")
+        # imported bindings: Ctrl+A select-all, Ctrl+C copy (selection
+        # present), Ctrl+V paste; then Ctrl+C with no selection must fall
+        # through to the shell as SIGINT (interrupt a sleep).
+        keys("ctrl+a", "ctrl+c", "ctrl+v"); time.sleep(0.6)
+        record("10.1", "imported Ctrl+A/C/V select/copy/paste",
+               p.poll() is None, f"rc={p.poll()}")
+        xdotool("mousemove", "300", "200", "click", "1"); time.sleep(0.5)
+        xdotool("type", "sleep 30"); keys("Return"); time.sleep(0.8)
+        keys("ctrl+c"); time.sleep(0.8)
+        xdotool("type", "echo sigint-ok > " + os.path.join(e.root, "sigint.txt"))
+        keys("Return"); time.sleep(0.8)
+        sigint = os.path.exists(os.path.join(e.root, "sigint.txt"))
+        record("10.6", "Ctrl+C no selection sends SIGINT", sigint,
+               f"marker={sigint}")
+        # find bar via imported Ctrl+F
+        shot0 = os.path.join(e.root, "find0.png"); screenshot(shot0)
+        keys("ctrl+f"); time.sleep(0.8)
+        xdotool("type", "sigint"); time.sleep(0.6)
+        keys("Return"); time.sleep(0.4); keys("shift+Return"); time.sleep(0.4)
+        shot1 = os.path.join(e.root, "find1.png"); screenshot(shot1)
+        diff = subprocess.run(["compare", "-metric", "AE", shot0, shot1, "null:"],
+                              capture_output=True, text=True).stderr.strip()
+        keys("Escape"); time.sleep(0.5)
+        record("10.7", "Ctrl+F find bar opens, searches, Esc closes",
+               p.poll() is None and diff.isdigit() and int(diff) > 500,
+               f"pixel-diff={diff} rc={p.poll()}")
 
         # 8 Preferences + 9 backdrop dressing
         keys("ctrl+comma"); time.sleep(1.5)
@@ -342,6 +413,13 @@ def main():
         pp = e.launch(["--preferences"]); time.sleep(1.5)
         record("1.6", "--preferences startup", pp.poll() is None and len(windows()) >= 2,
                f"windows={len(windows())}")
+        # 13 memory: idle PSS of the surviving GUI process
+        try:
+            rollup = open(f"/proc/{p2.pid}/smaps_rollup").read()
+            pss = [l for l in rollup.splitlines() if l.startswith("Pss:")][0]
+            record("13.1", "idle PSS recorded (Xvfb, Mesa llvmpipe)", True, pss)
+        except Exception as exc:
+            record("13.1", "idle PSS recorded (Xvfb, Mesa llvmpipe)", False, str(exc))
     finally:
         e.cleanup()
     log = "\n".join(LOGS)

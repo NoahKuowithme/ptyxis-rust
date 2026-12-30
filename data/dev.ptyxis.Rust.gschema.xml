@@ -186,7 +186,56 @@
     <key name="custom-links" type="a(ss)"><default>[]</default><summary>Custom links</summary></key>
   </schema>
 
+  <!-- Shortcut keys/defaults mirror upstream Ptyxis so its Shortcuts
+       settings import 1:1; split-pane keys are additions of this rewrite.
+       Empty default means unbound. -->
   <schema id="dev.ptyxis.Rust.Shortcuts" path="/dev/ptyxis/Rust/Shortcuts/">
+    <key name="copy-clipboard" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;c'</default><summary>Copy to Clipboard shortcut</summary></key>
+    <key name="paste-clipboard" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;v'</default><summary>Paste from Clipboard shortcut</summary></key>
+    <key name="new-tab" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;t'</default><summary>New Tab shortcut</summary></key>
+    <key name="new-window" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;n'</default><summary>New Window shortcut</summary></key>
+    <key name="tab-overview" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;o'</default><summary>Tab Overview shortcut</summary></key>
     <key name="preferences" type="s"><default>'&lt;ctrl&gt;comma'</default><summary>Preferences shortcut</summary></key>
+    <key name="show-keyboard-shortcuts" type="s"><default>'&lt;ctrl&gt;question'</default><summary>Keyboard Shortcuts shortcut</summary></key>
+    <key name="zoom-out" type="s"><default>'&lt;ctrl&gt;minus'</default><summary>Zoom Out shortcut</summary></key>
+    <key name="zoom-one" type="s"><default>'&lt;ctrl&gt;0'</default><summary>Reset Zoom shortcut</summary></key>
+    <key name="zoom-in" type="s"><default>'&lt;ctrl&gt;plus'</default><summary>Zoom In shortcut</summary></key>
+    <key name="toggle-fullscreen" type="s"><default>'F11'</default><summary>Toggle Fullscreen shortcut</summary></key>
+    <key name="reset" type="s"><default>''</default><summary>Reset Terminal shortcut</summary></key>
+    <key name="reset-and-clear" type="s"><default>''</default><summary>Reset Terminal and Clear History shortcut</summary></key>
+    <key name="search" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;f'</default><summary>Search History shortcut</summary></key>
+    <key name="select-all" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;a'</default><summary>Select All shortcut</summary></key>
+    <key name="select-none" type="s"><default>''</default><summary>Select None shortcut</summary></key>
+    <key name="popup-menu" type="s"><default>'&lt;shift&gt;F10'</default><summary>Popup Menu shortcut</summary></key>
+    <key name="primary-menu" type="s"><default>'F10'</default><summary>Primary Menu shortcut</summary></key>
+    <key name="tab-menu" type="s"><default>'&lt;alt&gt;comma'</default><summary>Tab Menu shortcut</summary></key>
+    <key name="move-previous-tab" type="s"><default>'&lt;ctrl&gt;Page_Up'</default><summary>Move to Previous Tab shortcut</summary></key>
+    <key name="move-next-tab" type="s"><default>'&lt;ctrl&gt;Page_Down'</default><summary>Move to Next Tab shortcut</summary></key>
+    <key name="move-tab-left" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;Page_Up'</default><summary>Move Tab Left shortcut</summary></key>
+    <key name="move-tab-right" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;Page_Down'</default><summary>Move Tab Right shortcut</summary></key>
+    <key name="detach-tab" type="s"><default>''</default><summary>Move Tab to New Window shortcut</summary></key>
+    <key name="close-tab" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;w'</default><summary>Close Tab shortcut</summary></key>
+    <key name="close-other-tabs" type="s"><default>''</default><summary>Close Other Tabs shortcut</summary></key>
+    <key name="close-window" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;q'</default><summary>Close Window shortcut</summary></key>
+    <key name="set-title" type="s"><default>''</default><summary>Set Title shortcut</summary></key>
+    <key name="focus-tab-1" type="s"><default>'&lt;alt&gt;1'</default><summary>Focus Tab 1 shortcut</summary></key>
+    <key name="focus-tab-2" type="s"><default>'&lt;alt&gt;2'</default><summary>Focus Tab 2 shortcut</summary></key>
+    <key name="focus-tab-3" type="s"><default>'&lt;alt&gt;3'</default><summary>Focus Tab 3 shortcut</summary></key>
+    <key name="focus-tab-4" type="s"><default>'&lt;alt&gt;4'</default><summary>Focus Tab 4 shortcut</summary></key>
+    <key name="focus-tab-5" type="s"><default>'&lt;alt&gt;5'</default><summary>Focus Tab 5 shortcut</summary></key>
+    <key name="focus-tab-6" type="s"><default>'&lt;alt&gt;6'</default><summary>Focus Tab 6 shortcut</summary></key>
+    <key name="focus-tab-7" type="s"><default>'&lt;alt&gt;7'</default><summary>Focus Tab 7 shortcut</summary></key>
+    <key name="focus-tab-8" type="s"><default>'&lt;alt&gt;8'</default><summary>Focus Tab 8 shortcut</summary></key>
+    <key name="focus-tab-9" type="s"><default>'&lt;alt&gt;9'</default><summary>Focus Tab 9 shortcut</summary></key>
+    <key name="focus-tab-10" type="s"><default>'&lt;alt&gt;0'</default><summary>Focus Tab 10 shortcut</summary></key>
+    <key name="focus-tab-last" type="s"><default>''</default><summary>Focus Last Tab shortcut</summary></key>
+    <key name="undo-close-tab" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;&lt;alt&gt;t'</default><summary>Undo Close Tab shortcut</summary></key>
+    <key name="split-right" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;d'</default><summary>Split Right shortcut</summary></key>
+    <key name="split-down" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;e'</default><summary>Split Down shortcut</summary></key>
+    <key name="close-pane" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;x'</default><summary>Close Pane shortcut</summary></key>
+    <key name="focus-next-pane" type="s"><default>'&lt;ctrl&gt;&lt;alt&gt;Tab'</default><summary>Focus Next Pane shortcut</summary></key>
+    <key name="focus-previous-pane" type="s"><default>'&lt;ctrl&gt;&lt;alt&gt;&lt;shift&gt;Tab'</default><summary>Focus Previous Pane shortcut</summary></key>
+    <key name="equalize-panes" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;0'</default><summary>Equalize Panes shortcut</summary></key>
+    <key name="toggle-maximize-pane" type="s"><default>'&lt;ctrl&gt;&lt;shift&gt;Return'</default><summary>Maximize Pane shortcut</summary></key>
   </schema>
 </schemalist>

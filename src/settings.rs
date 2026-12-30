@@ -20,6 +20,73 @@ use std::path::PathBuf;
 
 pub const APP_SCHEMA_ID: &str = "dev.ptyxis.Rust";
 pub const PROFILE_SCHEMA_ID: &str = "dev.ptyxis.Rust.Profile";
+pub const SHORTCUTS_SCHEMA_ID: &str = "dev.ptyxis.Rust.Shortcuts";
+
+/// Every shortcut key: upstream Ptyxis keys/defaults first (so upstream
+/// Shortcuts settings import 1:1, including keys whose action is not
+/// implemented yet — the imported value is preserved, never dropped),
+/// then this rewrite's split-pane additions. Empty default = unbound.
+pub const SHORTCUT_KEYS: &[(&str, &str, &str)] = &[
+    ("copy-clipboard", "Copy to Clipboard", "<ctrl><shift>c"),
+    ("paste-clipboard", "Paste from Clipboard", "<ctrl><shift>v"),
+    ("new-tab", "New Tab", "<ctrl><shift>t"),
+    ("new-window", "New Window", "<ctrl><shift>n"),
+    ("tab-overview", "Tab Overview", "<ctrl><shift>o"),
+    ("preferences", "Preferences", "<ctrl>comma"),
+    (
+        "show-keyboard-shortcuts",
+        "Keyboard Shortcuts",
+        "<ctrl>question",
+    ),
+    ("zoom-out", "Zoom Out", "<ctrl>minus"),
+    ("zoom-one", "Reset Zoom", "<ctrl>0"),
+    ("zoom-in", "Zoom In", "<ctrl>plus"),
+    ("toggle-fullscreen", "Toggle Fullscreen", "F11"),
+    ("reset", "Reset Terminal", ""),
+    ("reset-and-clear", "Reset Terminal and Clear History", ""),
+    ("search", "Search History", "<ctrl><shift>f"),
+    ("select-all", "Select All", "<ctrl><shift>a"),
+    ("select-none", "Select None", ""),
+    ("popup-menu", "Popup Menu", "<shift>F10"),
+    ("primary-menu", "Primary Menu", "F10"),
+    ("tab-menu", "Tab Menu", "<alt>comma"),
+    ("move-previous-tab", "Move to Previous Tab", "<ctrl>Page_Up"),
+    ("move-next-tab", "Move to Next Tab", "<ctrl>Page_Down"),
+    ("move-tab-left", "Move Tab Left", "<ctrl><shift>Page_Up"),
+    ("move-tab-right", "Move Tab Right", "<ctrl><shift>Page_Down"),
+    ("detach-tab", "Move Tab to New Window", ""),
+    ("close-tab", "Close Tab", "<ctrl><shift>w"),
+    ("close-other-tabs", "Close Other Tabs", ""),
+    ("close-window", "Close Window", "<ctrl><shift>q"),
+    ("set-title", "Set Title", ""),
+    ("focus-tab-1", "Focus Tab 1", "<alt>1"),
+    ("focus-tab-2", "Focus Tab 2", "<alt>2"),
+    ("focus-tab-3", "Focus Tab 3", "<alt>3"),
+    ("focus-tab-4", "Focus Tab 4", "<alt>4"),
+    ("focus-tab-5", "Focus Tab 5", "<alt>5"),
+    ("focus-tab-6", "Focus Tab 6", "<alt>6"),
+    ("focus-tab-7", "Focus Tab 7", "<alt>7"),
+    ("focus-tab-8", "Focus Tab 8", "<alt>8"),
+    ("focus-tab-9", "Focus Tab 9", "<alt>9"),
+    ("focus-tab-10", "Focus Tab 10", "<alt>0"),
+    ("focus-tab-last", "Focus Last Tab", ""),
+    ("undo-close-tab", "Undo Close Tab", "<ctrl><shift><alt>t"),
+    ("split-right", "Split Right", "<ctrl><shift>d"),
+    ("split-down", "Split Down", "<ctrl><shift>e"),
+    ("close-pane", "Close Pane", "<ctrl><shift>x"),
+    ("focus-next-pane", "Focus Next Pane", "<ctrl><alt>Tab"),
+    (
+        "focus-previous-pane",
+        "Focus Previous Pane",
+        "<ctrl><alt><shift>Tab",
+    ),
+    ("equalize-panes", "Equalize Panes", "<ctrl><shift>0"),
+    (
+        "toggle-maximize-pane",
+        "Maximize Pane",
+        "<ctrl><shift>Return",
+    ),
+];
 const EMBEDDED_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/schema/gschemas.compiled"));
 
@@ -79,6 +146,7 @@ pub struct ImportReport {
     pub merged_profiles: usize,
     pub copied_profiles: usize,
     pub skipped_profiles: usize,
+    pub imported_shortcuts: usize,
 }
 
 impl ImportReport {
@@ -90,7 +158,11 @@ impl ImportReport {
             self.copied_profiles,
             self.skipped_profiles,
             self.source_schema
-        )
+        ) + &(if self.imported_shortcuts > 0 {
+            format!(" Imported {} keyboard shortcut(s).", self.imported_shortcuts)
+        } else {
+            String::new()
+        })
     }
 }
 
@@ -138,14 +210,20 @@ struct UpstreamData {
     cursor_blink_mode: CursorBlinkMode,
     audible_bell: bool,
     visual_bell: bool,
+    enable_zoom_scroll_ctrl: bool,
+    /// User-set upstream shortcut values only (key, accelerator).
+    shortcuts: Vec<(String, String)>,
 }
 
 pub struct AppSettings {
     source: gio::SettingsSchemaSource,
     backend: Option<gio::SettingsBackend>,
     app: gio::Settings,
+    shortcuts_gsettings: gio::Settings,
     pub general: GeneralSettings,
     pub profiles: ProfileStore,
+    /// Effective accelerator per shortcut key ("" = unbound).
+    pub shortcuts: std::collections::BTreeMap<String, String>,
 }
 
 fn embedded_schema_source() -> Result<gio::SettingsSchemaSource, String> {
@@ -294,13 +372,21 @@ impl AppSettings {
         let default_uuid = app.string("default-profile-uuid").to_string();
         let profiles = ProfileStore::new(profiles, &default_uuid);
         let general = Self::read_general(&app);
+        let shortcuts_gsettings =
+            settings_for(&source, backend.as_ref(), SHORTCUTS_SCHEMA_ID, None)?;
+        let shortcuts = SHORTCUT_KEYS
+            .iter()
+            .map(|(key, _, _)| (key.to_string(), shortcuts_gsettings.string(key).to_string()))
+            .collect();
 
         let settings = Self {
             source,
             backend,
             app,
+            shortcuts_gsettings,
             general,
             profiles,
+            shortcuts,
         };
         // First run or corrupt profile list: persist the recovered store so
         // the next start has a stable default profile.
@@ -446,6 +532,38 @@ impl AppSettings {
         true
     }
 
+    pub fn shortcut(&self, key: &str) -> &str {
+        self.shortcuts.get(key).map(String::as_str).unwrap_or("")
+    }
+
+    pub fn set_shortcut(&mut self, key: &str, accelerator: &str) {
+        if !SHORTCUT_KEYS.iter().any(|(known, _, _)| *known == key) {
+            return;
+        }
+        self.shortcuts
+            .insert(key.to_string(), accelerator.to_string());
+        let _ = self.shortcuts_gsettings.set_string(key, accelerator);
+    }
+
+    /// Shortcuts GSettings object, for watching external changes.
+    pub fn shortcuts_settings(&self) -> gio::Settings {
+        self.shortcuts_gsettings.clone()
+    }
+
+    /// Write user-set upstream shortcut values over ours. Keys upstream
+    /// never customized are left alone, so local edits survive an import
+    /// that has nothing to say about them. Returns how many were applied.
+    fn apply_imported_shortcuts(&mut self, shortcuts: &[(String, String)]) -> usize {
+        let mut applied = 0;
+        for (key, accelerator) in shortcuts {
+            if SHORTCUT_KEYS.iter().any(|(known, _, _)| known == key) {
+                self.set_shortcut(key, accelerator);
+                applied += 1;
+            }
+        }
+        applied
+    }
+
     /// Import already-read upstream profiles with collision-safe semantics:
     ///
     /// - no UUID collision: imported as-is;
@@ -483,6 +601,7 @@ impl AppSettings {
             merged_profiles: 0,
             copied_profiles: 0,
             skipped_profiles: 0,
+            imported_shortcuts: 0,
         };
 
         for mut imported in imported_profiles {
@@ -617,11 +736,13 @@ impl AppSettings {
         default_source: &gio::SettingsSchemaSource,
     ) -> Result<ImportReport, String> {
         let data = Self::read_upstream(default_source)?;
-        Ok(self.import_profiles(
+        let mut report = self.import_profiles(
             &data.schema_id,
             (!data.default_uuid.is_empty()).then_some(data.default_uuid.as_str()),
             data.profiles,
-        ))
+        );
+        report.imported_shortcuts = self.apply_imported_shortcuts(&data.shortcuts);
+        Ok(report)
     }
 
     /// Apply the installed Ptyxis theme: import its profiles with the
@@ -678,7 +799,7 @@ impl AppSettings {
             ));
         }
 
-        let (import, tracked) = self.import_profiles_tracked(
+        let (mut import, tracked) = self.import_profiles_tracked(
             &data.schema_id,
             Some(data.default_uuid.as_str()),
             data.profiles,
@@ -695,7 +816,9 @@ impl AppSettings {
         self.general.scrollbar_policy = data.scrollbar_policy.clone();
         self.general.text_blink_mode = data.text_blink_mode.clone();
         self.general.blur_background = data.blur_background;
+        self.general.enable_zoom_scroll_ctrl = data.enable_zoom_scroll_ctrl;
         self.save_general();
+        let imported_shortcuts = self.apply_imported_shortcuts(&data.shortcuts);
 
         let profile = self
             .profiles
@@ -713,7 +836,10 @@ impl AppSettings {
                 profile.font_name.clone()
             },
             interface_style: data.interface_style,
-            import,
+            import: {
+                import.imported_shortcuts = imported_shortcuts;
+                import
+            },
         })
     }
 
@@ -799,6 +925,8 @@ impl AppSettings {
                 )),
                 audible_bell: bool_key("audible-bell", true),
                 visual_bell: bool_key("visual-bell", false),
+                enable_zoom_scroll_ctrl: bool_key("enable-zoom-scroll-ctrl", true),
+                shortcuts: read_upstream_shortcuts(default_source, schema_id, base_path),
             });
         }
 
@@ -808,6 +936,27 @@ impl AppSettings {
                 .to_string(),
         )
     }
+}
+
+/// User-set values from the upstream Shortcuts schema
+/// (`{schema}.Shortcuts` at `{base}Shortcuts/`). Missing schema or
+/// uncustomized keys yield nothing; defaults already match ours.
+fn read_upstream_shortcuts(
+    default_source: &gio::SettingsSchemaSource,
+    schema_id: &str,
+    base_path: &str,
+) -> Vec<(String, String)> {
+    let shortcuts_schema_id = format!("{schema_id}.Shortcuts");
+    let Some(schema) = default_source.lookup(&shortcuts_schema_id, true) else {
+        return Vec::new();
+    };
+    let path = format!("{base_path}Shortcuts/");
+    let settings = gio::Settings::new_full(&schema, None::<&gio::SettingsBackend>, Some(&path));
+    SHORTCUT_KEYS
+        .iter()
+        .filter(|(key, _, _)| schema.has_key(key) && settings.user_value(key).is_some())
+        .map(|(key, _, _)| (key.to_string(), settings.string(key).to_string()))
+        .collect()
 }
 
 /// Profile equality ignoring UUID and label. Used to recognize an imported
@@ -1191,6 +1340,13 @@ mod tests {
             cursor_blink_mode: CursorBlinkMode::Off,
             audible_bell: false,
             visual_bell: true,
+            enable_zoom_scroll_ctrl: true,
+            shortcuts: vec![
+                ("copy-clipboard".to_string(), "<ctrl>c".to_string()),
+                ("search".to_string(), "<ctrl>f".to_string()),
+                ("zoom-out".to_string(), "<ctrl>underscore".to_string()),
+                ("tab-overview".to_string(), "<ctrl><shift>o".to_string()),
+            ],
         }
     }
 
@@ -1295,6 +1451,30 @@ mod tests {
         assert_eq!(report.import.skipped_profiles, 1);
         assert_eq!(settings.profiles.profiles().len(), count);
         assert_eq!(settings.profiles.default_profile().palette, "fake-theme");
+    }
+
+    #[test]
+    fn apply_theme_imports_user_shortcuts_and_zoom_scroll() {
+        let backend = memory_backend();
+        let mut settings = AppSettings::load_with_backend(Some(backend.clone())).unwrap();
+        // Defaults before import.
+        assert_eq!(settings.shortcut("copy-clipboard"), "<ctrl><shift>c");
+        let report = settings
+            .apply_theme_data(upstream_theme_data(), &|id| id == "fake-theme")
+            .unwrap();
+        assert_eq!(report.import.imported_shortcuts, 4);
+        assert_eq!(settings.shortcut("copy-clipboard"), "<ctrl>c");
+        assert_eq!(settings.shortcut("search"), "<ctrl>f");
+        assert_eq!(settings.shortcut("zoom-out"), "<ctrl>underscore");
+        // Unimplemented actions keep their imported value.
+        assert_eq!(settings.shortcut("tab-overview"), "<ctrl><shift>o");
+        // Untouched keys keep local values.
+        assert_eq!(settings.shortcut("new-tab"), "<ctrl><shift>t");
+        assert!(settings.general.enable_zoom_scroll_ctrl);
+        // Persisted: a fresh load sees the imported bindings.
+        let reloaded = AppSettings::load_with_backend(Some(backend)).unwrap();
+        assert_eq!(reloaded.shortcut("copy-clipboard"), "<ctrl>c");
+        assert_eq!(reloaded.shortcut("search"), "<ctrl>f");
     }
 
     #[test]

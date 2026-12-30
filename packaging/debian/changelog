@@ -1,3 +1,34 @@
+ptyxis-rust (0.2.8) unstable; urgency=medium
+
+  * Superuser/remote scarf: foreground-process tracking now denotes
+    sudo (and root children such as apt under topgrade) and SSH in
+    the headerbar/tab bar with the palette Superuser/Remote colors,
+    matching upstream. Detection polls /proc for the focused pane's
+    foreground process group every 500ms and restores the theme
+    colors when the command ends.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Thu, 31 Dec 2026 00:30:00 +0800
+
+ptyxis-rust (0.2.7) unstable; urgency=medium
+
+  * Keyboard shortcuts are now fully customizable and importable:
+    applying the installed Ptyxis theme or importing profiles also
+    imports upstream shortcut bindings (all 40 upstream keys; values
+    for not-yet-implemented actions are preserved), bindings apply
+    live, and Preferences gained a Shortcuts page with key capture,
+    clear, and conflict handling.
+  * Ctrl+scroll zoom (enable-zoom-scroll-ctrl), per-tab zoom levels
+    matching upstream, find bar (Ctrl+F) with match-case/whole-words/
+    regex options, and upstream Ctrl+C semantics (copy only with a
+    selection, otherwise SIGINT).
+  * Memory: palette catalog unloads after use (only the in-use palette
+    stays resident), Preferences releases on close, idle malloc_trim
+    after 1s, fat LTO + panic=abort.
+  * Fix close-pane leaving the remaining pane parentless and dead to
+    input (stale GtkPaned child pointer disposed a frame later).
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Wed, 30 Dec 2026 21:10:00 +0800
+
 ptyxis-rust (0.2.6) unstable; urgency=medium
 
   * Fix apply-theme leaving the old profile in effect: CLI apply now
