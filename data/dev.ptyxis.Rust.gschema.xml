@@ -1,0 +1,192 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  SPDX-License-Identifier: GPL-3.0-or-later
+  Copyright (C) 2026 The Ptyxis Rust contributors
+
+  This schema intentionally uses a development ID and path. It must not
+  collide with an installed Ptyxis (org.gnome.Ptyxis / app.devsuite.Ptyxis).
+-->
+<schemalist>
+  <enum id="dev.ptyxis.Rust.CursorBlinkMode">
+    <value nick="system" value="0"/>
+    <value nick="on" value="1"/>
+    <value nick="off" value="2"/>
+  </enum>
+  <enum id="dev.ptyxis.Rust.CursorShape">
+    <value nick="block" value="0"/>
+    <value nick="ibeam" value="1"/>
+    <value nick="underline" value="2"/>
+  </enum>
+  <enum id="dev.ptyxis.Rust.EraseBinding">
+    <value nick="auto" value="0"/>
+    <value nick="ascii-backspace" value="1"/>
+    <value nick="ascii-delete" value="2"/>
+    <value nick="delete-sequence" value="3"/>
+    <value nick="tty" value="4"/>
+  </enum>
+  <enum id="dev.ptyxis.Rust.ExitAction">
+    <value nick="none" value="0"/>
+    <value nick="restart" value="1"/>
+    <value nick="close" value="2"/>
+  </enum>
+  <enum id="dev.ptyxis.Rust.InterfaceStyle">
+    <value nick="system" value="0"/>
+    <value nick="light" value="1"/>
+    <value nick="dark" value="4"/>
+  </enum>
+  <enum id="dev.ptyxis.Rust.NewTabPosition">
+    <value nick="last" value="0"/>
+    <value nick="next" value="1"/>
+  </enum>
+  <enum id="dev.ptyxis.Rust.PreserveDirectory">
+    <value nick="never" value="0"/>
+    <value nick="safe" value="1"/>
+    <value nick="always" value="2"/>
+  </enum>
+  <enum id="dev.ptyxis.Rust.ScrollbarPolicy">
+    <value nick="never" value="0"/>
+    <value nick="system" value="1"/>
+    <value nick="always" value="2"/>
+  </enum>
+  <enum id="dev.ptyxis.Rust.TextBlinkMode">
+    <value nick="never" value="0"/>
+    <value nick="focused" value="1"/>
+    <value nick="unfocused" value="2"/>
+    <value nick="always" value="3"/>
+  </enum>
+
+  <schema id="dev.ptyxis.Rust" path="/dev/ptyxis/Rust/">
+    <key name="default-profile-uuid" type="s">
+      <default>''</default>
+      <summary>Default profile UUID</summary>
+    </key>
+    <key name="profile-uuids" type="as">
+      <default>[]</default>
+      <summary>UUIDs of all profiles</summary>
+    </key>
+    <key name="interface-style" enum="dev.ptyxis.Rust.InterfaceStyle">
+      <default>'dark'</default>
+      <summary>Interface style</summary>
+    </key>
+    <key name="new-tab-position" enum="dev.ptyxis.Rust.NewTabPosition">
+      <default>'last'</default>
+      <summary>New tab position</summary>
+    </key>
+    <key name="scrollbar-policy" enum="dev.ptyxis.Rust.ScrollbarPolicy">
+      <default>'system'</default>
+      <summary>Scrollbar policy</summary>
+    </key>
+    <key name="restore-session" type="b">
+      <default>true</default>
+      <summary>Restore session</summary>
+    </key>
+    <key name="restore-window-size" type="b">
+      <default>true</default>
+      <summary>Restore window size</summary>
+    </key>
+    <key name="window-size" type="(uu)">
+      <default>(0,0)</default>
+      <summary>Window size</summary>
+    </key>
+    <key name="default-columns" type="u">
+      <default>80</default>
+      <range min="1" max="65535"/>
+      <summary>Default columns</summary>
+    </key>
+    <key name="default-rows" type="u">
+      <default>24</default>
+      <range min="1" max="65535"/>
+      <summary>Default rows</summary>
+    </key>
+    <key name="show-window-size" type="b">
+      <default>true</default>
+      <summary>Show window size popup</summary>
+    </key>
+    <key name="toast-on-copy-clipboard" type="b">
+      <default>true</default>
+      <summary>Toast on copy clipboard</summary>
+    </key>
+    <key name="enable-a11y" type="b">
+      <default>false</default>
+      <summary>Enable accessibility</summary>
+    </key>
+    <key name="enable-zoom-scroll-ctrl" type="b">
+      <default>true</default>
+      <summary>Enable Ctrl-scroll zoom</summary>
+    </key>
+    <key name="disable-padding" type="b">
+      <default>false</default>
+      <summary>Disable terminal padding</summary>
+    </key>
+    <key name="prompt-on-close" type="b">
+      <default>true</default>
+      <summary>Prompt on close with foreground process</summary>
+    </key>
+    <key name="ignore-osc-title" type="b">
+      <default>false</default>
+      <summary>Ignore OSC title</summary>
+    </key>
+    <key name="disable-dynamic-title" type="b">
+      <default>false</default>
+      <summary>Disable dynamic title</summary>
+    </key>
+    <key name="inhibit-logout" type="b">
+      <default>true</default>
+      <summary>Inhibit logout with foreground process</summary>
+    </key>
+    <key name="blur-background" type="b">
+      <default>false</default>
+      <summary>Blur transparent background</summary>
+    </key>
+    <key name="visual-process-leader" type="b">
+      <default>true</default>
+      <summary>Visual process leader</summary>
+    </key>
+    <key name="text-blink-mode" enum="dev.ptyxis.Rust.TextBlinkMode">
+      <default>'always'</default>
+      <summary>Text blink mode</summary>
+    </key>
+    <key name="word-char-exceptions" type="ms">
+      <default>nothing</default>
+      <summary>Word character exceptions</summary>
+    </key>
+  </schema>
+
+  <!-- Relocatable profile schema: /dev/ptyxis/Rust/Profiles/<uuid>/ -->
+  <schema id="dev.ptyxis.Rust.Profile">
+    <key name="label" type="s"><default>''</default><summary>Label</summary></key>
+    <key name="palette" type="s"><default>'gnome'</default><summary>Palette ID</summary></key>
+    <key name="use-system-font" type="b"><default>true</default><summary>Use system font</summary></key>
+    <key name="font-name" type="s"><default>'Monospace 10'</default><summary>Font name</summary></key>
+    <key name="opacity" type="d"><default>1</default><range min="0" max="1"/><summary>Opacity</summary></key>
+    <key name="limit-scrollback" type="b"><default>true</default><summary>Limit scrollback</summary></key>
+    <key name="scrollback-lines" type="i"><default>10000</default><range min="0" max="2147483647"/><summary>Scrollback lines</summary></key>
+    <key name="scroll-on-output" type="b"><default>false</default><summary>Scroll on output</summary></key>
+    <key name="scroll-on-keystroke" type="b"><default>true</default><summary>Scroll on keystroke</summary></key>
+    <key name="cursor-shape" enum="dev.ptyxis.Rust.CursorShape"><default>'block'</default><summary>Cursor shape</summary></key>
+    <key name="cursor-blink-mode" enum="dev.ptyxis.Rust.CursorBlinkMode"><default>'system'</default><summary>Cursor blink mode</summary></key>
+    <key name="audible-bell" type="b"><default>true</default><summary>Audible bell</summary></key>
+    <key name="visual-bell" type="b"><default>true</default><summary>Visual bell</summary></key>
+    <key name="allow-bold" type="b"><default>true</default><summary>Allow bold</summary></key>
+    <key name="bold-is-bright" type="b"><default>false</default><summary>Bold is bright</summary></key>
+    <key name="login-shell" type="b"><default>false</default><summary>Login shell</summary></key>
+    <key name="use-custom-command" type="b"><default>false</default><summary>Use custom command</summary></key>
+    <key name="custom-command" type="s"><default>''</default><summary>Custom command</summary></key>
+    <key name="initial-directory" type="s"><default>''</default><summary>Initial directory</summary></key>
+    <key name="preserve-directory" enum="dev.ptyxis.Rust.PreserveDirectory"><default>'safe'</default><summary>Preserve directory</summary></key>
+    <key name="exit-action" enum="dev.ptyxis.Rust.ExitAction"><default>'close'</default><summary>Exit action</summary></key>
+    <key name="cell-width-scale" type="d"><default>1.0</default><range min="1.0" max="2.0"/><summary>Cell width scale</summary></key>
+    <key name="cell-height-scale" type="d"><default>1.0</default><range min="1.0" max="2.0"/><summary>Cell height scale</summary></key>
+    <key name="cjk-ambiguous-width" type="i"><default>1</default><range min="1" max="2"/><summary>CJK ambiguous width</summary></key>
+    <key name="backspace-binding" enum="dev.ptyxis.Rust.EraseBinding"><default>'ascii-delete'</default><summary>Backspace binding</summary></key>
+    <key name="delete-binding" enum="dev.ptyxis.Rust.EraseBinding"><default>'delete-sequence'</default><summary>Delete binding</summary></key>
+    <key name="default-container" type="s"><default>'session'</default><summary>Default container</summary></key>
+    <key name="preserve-container" type="b"><default>true</default><summary>Preserve container</summary></key>
+    <key name="use-proxy" type="b"><default>true</default><summary>Use proxy</summary></key>
+    <key name="custom-links" type="a(ss)"><default>[]</default><summary>Custom links</summary></key>
+  </schema>
+
+  <schema id="dev.ptyxis.Rust.Shortcuts" path="/dev/ptyxis/Rust/Shortcuts/">
+    <key name="preferences" type="s"><default>'&lt;ctrl&gt;comma'</default><summary>Preferences shortcut</summary></key>
+  </schema>
+</schemalist>

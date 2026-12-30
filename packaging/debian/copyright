@@ -1,0 +1,34 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Ptyxis Rust
+Upstream-Contact: The Ptyxis Rust contributors
+Comment: Upstream Ptyxis is at https://gitlab.gnome.org/chergert/ptyxis
+
+Files: *
+Copyright: 2026 The Ptyxis Rust contributors
+License: GPL-3.0-or-later
+ Ptyxis Rust is an independent, unofficial Rust rewrite of the
+ application logic of Ptyxis, the GNOME terminal developed by
+ Christian Hergert and its contributors. It is not affiliated with,
+ endorsed by, or released by the Ptyxis project, its author, or GNOME.
+ "Ptyxis" is used only to identify the upstream project this rewrite is
+ based on. The built-in GNOME palette values follow upstream's
+ src/palettes/gnome.palette. The application icon shipped in this
+ package is original artwork for this project, not upstream artwork.
+
+Files: usr/share/icons/hicolor/scalable/apps/dev.ptyxis.Rust.svg
+Copyright: 2026 The Ptyxis Rust contributors
+License: GPL-3.0-or-later
+
+License: GPL-3.0-or-later
+ This program is free software: you can redistribute it and/or modify
+ it under the terms of the GNU General Public License as published by
+ the Free Software Foundation, either version 3 of the License, or
+ (at your option) any later version.
+ .
+ This program is distributed in the hope that it will be useful,
+ but WITHOUT ANY WARRANTY; without even the implied warranty of
+ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ GNU General Public License for more details.
+ .
+ On Debian systems, the complete text of the GNU General Public
+ License version 3 can be found in "/usr/share/common-licenses/GPL-3".

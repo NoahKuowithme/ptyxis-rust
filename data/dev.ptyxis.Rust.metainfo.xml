@@ -1,0 +1,99 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 The Ptyxis Rust contributors -->
+<component type="desktop-application">
+  <id>dev.ptyxis.Rust</id>
+  <metadata_license>GPL-3.0-or-later</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>Ptyxis Rust</name>
+  <name xml:lang="zh_TW">Ptyxis Rust</name>
+  <summary>Unofficial Rust rewrite of the Ptyxis terminal, with split panes</summary>
+  <summary xml:lang="zh_TW">Ptyxis 終端機的非官方 Rust 改寫版，支援分割窗格</summary>
+  <description>
+    <p>
+      Ptyxis Rust is an independent, unofficial Rust rewrite of the
+      application logic of Ptyxis, the GNOME terminal developed by
+      Christian Hergert and its contributors. It keeps the same native
+      stack as upstream — GTK4, libadwaita and VTE — and adds recursive
+      split panes: every tab can hold multiple terminals side by side or
+      stacked, each with its own shell.
+    </p>
+    <p>
+      Features include tabs, profiles with per-pane assignment, terminal
+      color palettes with a searchable selector and import, a preferences
+      window, session layout restore, and read-only import of profiles
+      from an installed Ptyxis. It installs side by side with the
+      original Ptyxis and uses its own application ID and settings.
+    </p>
+    <p>
+      This project is not affiliated with, endorsed by, or released by
+      the Ptyxis project, its author, or GNOME. It is not yet a complete
+      replacement for upstream Ptyxis.
+    </p>
+    <p xml:lang="zh_TW">
+      Ptyxis Rust 是 Ptyxis 應用邏輯的獨立、非官方 Rust 改寫版，沿用
+      GTK4、libadwaita 與 VTE，並新增遞迴分割窗格：每個分頁可同時放
+      多個終端機。含分頁、profiles、palette 選擇與匯入、偏好設定、
+      工作階段還原，以及唯讀匯入已安裝 Ptyxis 的 profiles；可與原版
+      Ptyxis 並存。本專案與 Ptyxis 專案、其作者或 GNOME 無隸屬關係，
+      目前還不是上游的完整替代品。
+    </p>
+  </description>
+  <developer id="dev.ptyxis.Rust">
+    <name>The Ptyxis Rust contributors</name>
+  </developer>
+  <launchable type="desktop-id">dev.ptyxis.Rust.desktop</launchable>
+  <icon type="stock">dev.ptyxis.Rust</icon>
+  <categories>
+    <category>System</category>
+    <category>TerminalEmulator</category>
+  </categories>
+  <keywords>
+    <keyword>terminal</keyword>
+    <keyword>shell</keyword>
+    <keyword>split</keyword>
+    <keyword>console</keyword>
+    <keyword xml:lang="zh_TW">終端機</keyword>
+    <keyword xml:lang="zh_TW">分割</keyword>
+  </keywords>
+  <provides>
+    <binary>ptyxis-rust</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.6" date="2026-12-30">
+      <description>
+        <p>Applying the installed Ptyxis theme now reliably switches the default profile, saved session, and live panes to the applied profile, even when a customized profile already uses the upstream UUID.</p>
+      </description>
+    </release>
+    <release version="0.2.5" date="2026-12-30">
+      <description>
+        <p>Fixes installed-palette discovery: the embedded GResource section is named .gresource.ptyxis, and stripped binaries are found by scanning for the GResource blob. Applying the installed Ptyxis theme now resolves built-in palettes such as Horizon.</p>
+      </description>
+    </release>
+    <release version="0.2.4" date="2026-12-30">
+      <description>
+        <p>Fixes the unfocused (backdrop) header turning white and adds a rerunnable VM QA matrix.</p>
+      </description>
+    </release>
+    <release version="0.2.3" date="2026-12-30">
+      <description>
+        <p>Window dressing: the window, header and tab strip now follow the focused pane palette and opacity, with translucent backgrounds, titlebar/selected-tab/popover/bell/accent colors, optional backdrop blur, upstream terminal padding, and the real system monospace font.</p>
+      </description>
+    </release>
+    <release version="0.2.2" date="2026-12-30">
+      <description>
+        <p>One-click apply of the installed Ptyxis theme: palettes built into the installed Ptyxis binary are read in memory (read-only) into the selector, and the upstream default profile and appearance settings can be applied from Preferences or --apply-ptyxis-theme.</p>
+      </description>
+    </release>
+    <release version="0.2.1" date="2026-12-30">
+      <description>
+        <p>Bug-fix release: fixes a crash when importing profiles from Preferences, merges the upstream default profile instead of skipping it, and stops rebuilding all preferences pages on every change.</p>
+      </description>
+    </release>
+    <release version="0.2.0" date="2026-12-30">
+      <description>
+        <p>Profiles, palettes and a preferences window, on top of tabs and recursive split panes.</p>
+      </description>
+    </release>
+  </releases>
+</component>

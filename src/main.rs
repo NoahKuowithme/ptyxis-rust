@@ -1,0 +1,2254 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 The Ptyxis Rust contributors
+
+use adw::prelude::*;
+use gtk::{gio, glib};
+mod preferences;
+
+use preferences::SharedState;
+use ptyxis_rust::dressing::{Dressing, DressingColors};
+use ptyxis_rust::installed::discover_installed_palettes;
+use ptyxis_rust::layout::{ClosePaneResult, Layout, LayoutNode, PaneId, SplitId, SplitOrientation};
+use ptyxis_rust::palette::{import_palette, PaletteCatalog};
+use ptyxis_rust::profile::{
+    CursorBlinkMode, CursorShape, EraseBinding, ExitAction, PreserveDirectory, Profile,
+};
+use ptyxis_rust::session::{Session, TabSession};
+use ptyxis_rust::settings::{
+    installed_palette_dirs, profile_font_description, user_palette_dir, AppSettings,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+use vte::prelude::*;
+
+// A neutral development ID: this is a rewrite in progress, not an official
+// GNOME release, and it must not collide with an installed Ptyxis.
+const APP_ID: &str = "dev.ptyxis.Rust";
+const APP_NAME: &str = "Ptyxis Rust";
+const DEFAULT_FONT_SIZE: f64 = 10.0;
+
+#[derive(Debug, Clone)]
+struct Options {
+    working_directory: Option<PathBuf>,
+    command: Vec<String>,
+    restore_session: bool,
+    standalone: bool,
+    import_palette: Option<PathBuf>,
+    import_upstream: bool,
+    apply_theme: bool,
+    open_preferences: bool,
+    preferences_page: Option<String>,
+    tab_with_profile: Option<String>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            working_directory: None,
+            command: Vec::new(),
+            restore_session: true,
+            standalone: std::env::var_os("PTYXIS_RUST_STANDALONE").is_some(),
+            import_palette: None,
+            import_upstream: false,
+            apply_theme: false,
+            open_preferences: false,
+            preferences_page: None,
+            tab_with_profile: None,
+        }
+    }
+}
+
+enum ParseResult {
+    Run(Options),
+    Exit(i32),
+}
+
+fn print_help() {
+    println!(
+        "{APP_NAME} {version}\n\nUsage: ptyxis-rust [OPTIONS] [-- COMMAND [ARGS...]]\n\nOptions:\n  -d, --working-directory DIR  Start in DIR\n      --no-restore             Do not restore or save the session layout\n      --standalone             Start a separate application instance\n      --import-palette=FILE    Import a .palette file and exit\n      --import-ptyxis-profiles Import profiles from an installed Ptyxis and exit\n      --apply-ptyxis-theme     Apply the installed Ptyxis theme (default profile, palette, font, interface style) and exit\n      --preferences            Open Preferences on startup\n      --tab-with-profile=UUID  Start a tab with the given profile UUID\n  -h, --help                   Show this help\n      --version                Show version",
+        version = env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn parse_options() -> ParseResult {
+    let mut options = Options::default();
+    let mut args = std::env::args().skip(1).peekable();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "-h" | "--help" => {
+                print_help();
+                return ParseResult::Exit(0);
+            }
+            "--version" => {
+                println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+                return ParseResult::Exit(0);
+            }
+            "--no-restore" => options.restore_session = false,
+            "--standalone" => options.standalone = true,
+            "--import-ptyxis-profiles" => options.import_upstream = true,
+            "--apply-ptyxis-theme" => options.apply_theme = true,
+            "--preferences" => options.open_preferences = true,
+            "-d" | "--working-directory" => {
+                let Some(dir) = args.next() else {
+                    eprintln!("ptyxis-rust: --working-directory requires a directory");
+                    return ParseResult::Exit(2);
+                };
+                options.working_directory = Some(PathBuf::from(dir));
+            }
+            "--" => {
+                options.command = args.collect();
+                break;
+            }
+            _ if arg.starts_with("--import-palette=") => {
+                options.import_palette = Some(PathBuf::from(&arg["--import-palette=".len()..]));
+            }
+            _ if arg.starts_with("--tab-with-profile=") => {
+                options.tab_with_profile = Some(arg["--tab-with-profile=".len()..].to_string());
+            }
+            _ if arg.starts_with("--preferences-page=") => {
+                options.open_preferences = true;
+                options.preferences_page = Some(arg["--preferences-page=".len()..].to_string());
+            }
+            _ if arg.starts_with("--working-directory=") => {
+                options.working_directory =
+                    Some(PathBuf::from(&arg["--working-directory=".len()..]));
+            }
+            _ => {
+                eprintln!("ptyxis-rust: unknown option: {arg}");
+                eprintln!("Try 'ptyxis-rust --help' for more information.");
+                return ParseResult::Exit(2);
+            }
+        }
+    }
+    ParseResult::Run(options)
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/"))
+}
+
+fn valid_cwd(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.to_path_buf()
+    } else {
+        home_dir()
+    }
+}
+
+fn shell_command() -> Vec<String> {
+    if let Some(shell) = std::env::var_os("PTYXIS_RUST_SHELL") {
+        let shell = shell.to_string_lossy().into_owned();
+        if Path::new(&shell).is_file() {
+            return vec![shell];
+        }
+    }
+    if let Some(shell) = std::env::var_os("SHELL") {
+        let shell = shell.to_string_lossy().into_owned();
+        if Path::new(&shell).is_file() {
+            return vec![shell];
+        }
+    }
+    vec!["/bin/bash".to_string()]
+}
+
+fn session_path() -> PathBuf {
+    glib::user_config_dir().join(APP_ID).join("session.json")
+}
+
+fn load_session() -> Option<Session> {
+    let data = std::fs::read(session_path()).ok()?;
+    let session: Session = serde_json::from_slice(&data).ok()?;
+    session.is_supported().then_some(session)
+}
+
+fn schedule_malloc_trim() {
+    // Return free heap pages after panes/tabs close. This is delayed so it
+    // never runs on an input or resize path.
+    glib::timeout_add_seconds_local_once(5, || unsafe {
+        libc::malloc_trim(0);
+    });
+}
+
+fn rgba(value: &str) -> Option<gtk::gdk::RGBA> {
+    gtk::gdk::RGBA::parse(value).ok()
+}
+
+fn command_for_profile(profile: &Profile, explicit: Option<Vec<String>>) -> Vec<String> {
+    if let Some(command) = explicit {
+        if !command.is_empty() {
+            return command;
+        }
+    }
+    if profile.use_custom_command && !profile.custom_command.trim().is_empty() {
+        if let Ok(argv) = glib::shell_parse_argv(&profile.custom_command) {
+            let argv: Vec<String> = argv
+                .iter()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .collect();
+            if !argv.is_empty() {
+                return argv;
+            }
+        }
+    }
+    let mut command = shell_command();
+    if profile.login_shell {
+        if let Some(shell) = command.first_mut() {
+            if let Some(name) = Path::new(shell).file_name() {
+                *shell = format!("-{}", name.to_string_lossy());
+            }
+        }
+        // VTE spawns argv[0] as the program; keep the real path in a wrapper
+        // only when needed by using the shell's login flag instead.
+        let shell = shell_command().remove(0);
+        command = vec![shell, "-l".to_string()];
+    }
+    command
+}
+
+fn cwd_for_profile(profile: &Profile, inherited: &Path, explicit: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit {
+        return valid_cwd(path);
+    }
+    if profile.preserve_directory == PreserveDirectory::Never
+        || profile.preserve_directory == PreserveDirectory::Safe
+            && profile.use_custom_command
+            && !profile.custom_command.trim().is_empty()
+    {
+        if !profile.initial_directory.trim().is_empty() {
+            return valid_cwd(Path::new(&profile.initial_directory));
+        }
+        return home_dir();
+    }
+    valid_cwd(inherited)
+}
+
+fn initial_cwd_for_profile(profile: &Profile, fallback: &Path) -> PathBuf {
+    if !profile.initial_directory.trim().is_empty() {
+        valid_cwd(Path::new(&profile.initial_directory))
+    } else {
+        valid_cwd(fallback)
+    }
+}
+
+struct Pane {
+    terminal: vte::Terminal,
+    scrolled: gtk::ScrolledWindow,
+    cwd: RefCell<PathBuf>,
+    title: RefCell<String>,
+    profile_uuid: RefCell<String>,
+    command: RefCell<Vec<String>>,
+}
+
+impl Pane {
+    fn display_title(&self) -> String {
+        let title = self.title.borrow();
+        if !title.trim().is_empty() {
+            return title.clone();
+        }
+        let cwd = self.cwd.borrow();
+        cwd.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "Terminal".to_string())
+    }
+}
+
+struct TabState {
+    page: RefCell<Option<adw::TabPage>>,
+    holder: gtk::Box,
+    layout: RefCell<Layout>,
+    panes: RefCell<HashMap<PaneId, Rc<Pane>>>,
+    split_widgets: RefCell<HashMap<SplitId, gtk::Paned>>,
+    window: Weak<WindowState>,
+}
+
+impl TabState {
+    fn focused_pane(&self) -> Option<Rc<Pane>> {
+        let focused = self.layout.borrow().focused();
+        self.panes.borrow().get(&focused).cloned()
+    }
+
+    fn update_title(&self) {
+        let Some(pane) = self.focused_pane() else {
+            return;
+        };
+        let page = self.page.borrow().clone();
+        if let Some(page) = page {
+            page.set_title(&pane.display_title());
+            let cwd = pane.cwd.borrow().to_string_lossy().into_owned();
+            page.set_tooltip(&cwd);
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.update_window_title();
+        }
+    }
+
+    fn focus_pane(&self, pane_id: PaneId, grab: bool) {
+        if !self.layout.borrow_mut().set_focused(pane_id) {
+            return;
+        }
+        self.update_title();
+        if grab {
+            let pane = self.panes.borrow().get(&pane_id).cloned();
+            if let Some(pane) = pane {
+                glib::timeout_add_local_once(std::time::Duration::from_millis(10), move || {
+                    pane.terminal.grab_focus();
+                });
+            }
+        }
+        if let Some(window) = self.window.upgrade() {
+            window.queue_dressing_update();
+            window.save_session();
+        }
+    }
+
+    fn rebuild(&self) {
+        // Detach every pane first. The VTE widgets and their PTYs survive;
+        // only the GtkPaned containers are recreated from the model.
+        // Snapshot first: unparenting emits GTK signals whose callbacks may
+        // touch the pane map; never iterate it under a borrow.
+        let panes: Vec<Rc<Pane>> = self.panes.borrow().values().cloned().collect();
+        for pane in panes {
+            if pane.scrolled.parent().is_some() {
+                pane.scrolled.unparent();
+            }
+        }
+        while let Some(child) = self.holder.first_child() {
+            self.holder.remove(&child);
+        }
+        // Drop old Paned widgets outside the borrow; destroying them can
+        // emit position notifications that rebuild split widgets.
+        let old_split_widgets = std::mem::take(&mut *self.split_widgets.borrow_mut());
+        drop(old_split_widgets);
+
+        // Clone the model before building widgets: Paned construction and
+        // position notifications can re-enter the layout borrow.
+        let layout = self.layout.borrow().clone();
+        let root_widget = if let Some(maximized) = layout.maximized() {
+            let pane = self.panes.borrow().get(&maximized).cloned();
+            pane.map(|pane| pane.scrolled.clone().upcast::<gtk::Widget>())
+        } else {
+            Some(self.build_node(layout.root()))
+        };
+
+        if let Some(widget) = root_widget {
+            widget.set_hexpand(true);
+            widget.set_vexpand(true);
+            self.holder.append(&widget);
+        }
+        self.schedule_paned_positions();
+        self.update_title();
+    }
+
+    fn build_node(&self, node: &LayoutNode) -> gtk::Widget {
+        match node {
+            LayoutNode::Leaf { pane } => self
+                .panes
+                .borrow()
+                .get(pane)
+                .map(|pane| pane.scrolled.clone().upcast::<gtk::Widget>())
+                .unwrap_or_else(|| gtk::Label::new(Some("Missing pane")).upcast()),
+            LayoutNode::Split {
+                id,
+                orientation,
+                first,
+                second,
+                ..
+            } => {
+                let gtk_orientation = match orientation {
+                    SplitOrientation::Horizontal => gtk::Orientation::Horizontal,
+                    SplitOrientation::Vertical => gtk::Orientation::Vertical,
+                };
+                let paned = gtk::Paned::new(gtk_orientation);
+                paned.set_wide_handle(true);
+                paned.set_resize_start_child(true);
+                paned.set_resize_end_child(true);
+                paned.set_shrink_start_child(false);
+                paned.set_shrink_end_child(false);
+                paned.set_start_child(Some(&self.build_node(first)));
+                paned.set_end_child(Some(&self.build_node(second)));
+
+                let split_id = *id;
+                let orientation = *orientation;
+                let weak_tab = self
+                    .window
+                    .upgrade()
+                    .and_then(|window| window.find_tab_weak(self));
+                if let Some(weak_tab) = weak_tab {
+                    paned.connect_position_notify(move |paned| {
+                        let Some(tab) = weak_tab.upgrade() else {
+                            return;
+                        };
+                        let extent = match orientation {
+                            SplitOrientation::Horizontal => paned.width(),
+                            SplitOrientation::Vertical => paned.height(),
+                        };
+                        let position = paned.position();
+                        if extent > 0 && position > 0 && position < extent {
+                            let ratio = position as f64 / extent as f64;
+                            let mut layout = tab.layout.borrow_mut();
+                            if layout
+                                .ratio(split_id)
+                                .map(|old| (old - ratio).abs() > 0.001)
+                                .unwrap_or(false)
+                            {
+                                layout.set_ratio(split_id, ratio);
+                                drop(layout);
+                                if let Some(window) = tab.window.upgrade() {
+                                    window.save_session();
+                                }
+                            }
+                        }
+                    });
+                }
+                self.split_widgets
+                    .borrow_mut()
+                    .insert(split_id, paned.clone());
+                paned.upcast()
+            }
+        }
+    }
+
+    fn schedule_paned_positions(&self) {
+        if self.split_widgets.borrow().is_empty() {
+            return;
+        }
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let Some(weak_tab) = window.find_tab_weak(self) else {
+            return;
+        };
+        let frames = Rc::new(Cell::new(0));
+        self.holder.add_tick_callback(move |_, _| {
+            let Some(tab) = weak_tab.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            tab.apply_paned_positions();
+            let next = frames.get() + 1;
+            frames.set(next);
+            if next >= 3 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+
+    fn apply_paned_positions(&self) {
+        // Snapshot ratios and widgets, then drop both borrows:
+        // set_position emits position-notify, whose handler mutably borrows
+        // the layout. Holding either borrow here was a re-entrancy panic
+        // waiting to happen.
+        let layout = self.layout.borrow().clone();
+        let widgets: Vec<(SplitId, gtk::Paned)> = self
+            .split_widgets
+            .borrow()
+            .iter()
+            .map(|(id, paned)| (*id, paned.clone()))
+            .collect();
+        for (split_id, paned) in widgets {
+            let Some(ratio) = layout.ratio(split_id) else {
+                continue;
+            };
+            let extent = match paned.orientation() {
+                gtk::Orientation::Horizontal => paned.width(),
+                _ => paned.height(),
+            };
+            if extent > 0 {
+                let position = ((extent as f64) * ratio).round() as i32;
+                if (paned.position() - position).abs() > 1 {
+                    paned.set_position(position);
+                }
+            }
+        }
+    }
+
+    fn split_focused(self: &Rc<Self>, orientation: SplitOrientation) {
+        let Some(window) = self.window.upgrade() else {
+            return;
+        };
+        let (cwd, profile_uuid) = self
+            .focused_pane()
+            .map(|pane| {
+                (
+                    pane.cwd.borrow().clone(),
+                    pane.profile_uuid.borrow().clone(),
+                )
+            })
+            .unwrap_or_else(|| {
+                (
+                    home_dir(),
+                    window
+                        .shared
+                        .settings
+                        .borrow()
+                        .profiles
+                        .default_uuid()
+                        .to_string(),
+                )
+            });
+        let profile = window.profile(&profile_uuid);
+        let cwd = cwd_for_profile(&profile, &cwd, None);
+        let new_pane_id = self.layout.borrow_mut().split_focused(orientation);
+        let pane = window.create_pane(self, new_pane_id, cwd, None, profile_uuid);
+        self.panes.borrow_mut().insert(new_pane_id, pane);
+        self.rebuild();
+        self.focus_pane(new_pane_id, true);
+        window.save_session();
+    }
+
+    fn close_pane(self: &Rc<Self>, pane_id: PaneId) {
+        let result = self.layout.borrow_mut().close_pane(pane_id);
+        match result {
+            ClosePaneResult::Closed { focus } => {
+                let removed_pane = self.panes.borrow_mut().remove(&pane_id);
+                drop(removed_pane);
+                self.rebuild();
+                self.focus_pane(focus, true);
+                schedule_malloc_trim();
+                if let Some(window) = self.window.upgrade() {
+                    window.save_session();
+                }
+            }
+            ClosePaneResult::LastPane => {
+                if let Some(window) = self.window.upgrade() {
+                    window.close_tab(self);
+                }
+            }
+            ClosePaneResult::NotFound => {}
+        }
+    }
+}
+
+thread_local! {
+    // GTK widgets and action closures only hold weak references to the Rust
+    // state. Keep each window state alive until its GtkWindow is destroyed.
+    static WINDOWS: RefCell<Vec<Rc<WindowState>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct WindowState {
+    app: adw::Application,
+    window: adw::ApplicationWindow,
+    tab_view: adw::TabView,
+    window_title: adw::WindowTitle,
+    tabs: RefCell<Vec<Rc<TabState>>>,
+    shared: SharedState,
+    preferences: RefCell<Option<adw::PreferencesWindow>>,
+    toast_overlay: adw::ToastOverlay,
+    dressing_provider: gtk::CssProvider,
+    dressing_class: String,
+    dressing_queued: Cell<bool>,
+    zoom_delta: Cell<f64>,
+    save_session: bool,
+    save_pending: Cell<bool>,
+    focus_grace_until: Cell<Instant>,
+}
+
+impl WindowState {
+    fn find_tab_weak(&self, tab: &TabState) -> Option<Weak<TabState>> {
+        self.tabs
+            .borrow()
+            .iter()
+            .find(|candidate| std::ptr::eq(candidate.as_ref(), tab))
+            .map(Rc::downgrade)
+    }
+
+    fn selected_tab(&self) -> Option<Rc<TabState>> {
+        let page = self.tab_view.selected_page()?;
+        self.tabs
+            .borrow()
+            .iter()
+            .find(|tab| tab.page.borrow().as_ref() == Some(&page))
+            .cloned()
+    }
+
+    fn update_window_title(&self) {
+        if let Some(tab) = self.selected_tab() {
+            if let Some(pane) = tab.focused_pane() {
+                self.window_title.set_title(&pane.display_title());
+                let cwd = pane.cwd.borrow().to_string_lossy().into_owned();
+                self.window_title.set_subtitle(&cwd);
+                self.window.set_title(Some(&pane.display_title()));
+                return;
+            }
+        }
+        self.window_title.set_title(APP_NAME);
+        self.window_title.set_subtitle("");
+        self.window.set_title(Some(APP_NAME));
+    }
+
+    fn profile(&self, uuid: &str) -> Profile {
+        self.shared
+            .settings
+            .borrow()
+            .profiles
+            .get_or_default(uuid)
+            .clone()
+    }
+
+    fn apply_profile_to_pane(&self, pane: &Pane) {
+        let profile_uuid = pane.profile_uuid.borrow().clone();
+        let profile = self.profile(&profile_uuid);
+        self.apply_profile(&pane.terminal, &profile);
+        let scrollbar_policy = self
+            .shared
+            .settings
+            .borrow()
+            .general
+            .scrollbar_policy
+            .clone();
+        let policy = match scrollbar_policy.as_str() {
+            "never" => gtk::PolicyType::Never,
+            "always" => gtk::PolicyType::Always,
+            _ => gtk::PolicyType::Automatic,
+        };
+        pane.scrolled.set_vscrollbar_policy(policy);
+    }
+
+    fn apply_profile(&self, terminal: &vte::Terminal, profile: &Profile) {
+        terminal.set_scrollback_lines(if profile.limit_scrollback {
+            profile.scrollback_lines as i64
+        } else {
+            -1
+        });
+        terminal.set_scroll_on_keystroke(profile.scroll_on_keystroke);
+        terminal.set_scroll_on_output(profile.scroll_on_output);
+        terminal.set_audible_bell(profile.audible_bell);
+        terminal.set_bold_is_bright(profile.bold_is_bright);
+        terminal.set_cursor_shape(match profile.cursor_shape {
+            CursorShape::Block => vte::CursorShape::Block,
+            CursorShape::IBeam => vte::CursorShape::Ibeam,
+            CursorShape::Underline => vte::CursorShape::Underline,
+        });
+        terminal.set_cursor_blink_mode(match profile.cursor_blink_mode {
+            CursorBlinkMode::System => vte::CursorBlinkMode::System,
+            CursorBlinkMode::On => vte::CursorBlinkMode::On,
+            CursorBlinkMode::Off => vte::CursorBlinkMode::Off,
+        });
+        terminal.set_backspace_binding(match profile.backspace_binding {
+            EraseBinding::Auto => vte::EraseBinding::Auto,
+            EraseBinding::AsciiBackspace => vte::EraseBinding::AsciiBackspace,
+            EraseBinding::AsciiDelete => vte::EraseBinding::AsciiDelete,
+            EraseBinding::DeleteSequence => vte::EraseBinding::DeleteSequence,
+            EraseBinding::Tty => vte::EraseBinding::Tty,
+        });
+        terminal.set_delete_binding(match profile.delete_binding {
+            EraseBinding::Auto => vte::EraseBinding::Auto,
+            EraseBinding::AsciiBackspace => vte::EraseBinding::AsciiBackspace,
+            EraseBinding::AsciiDelete => vte::EraseBinding::AsciiDelete,
+            EraseBinding::DeleteSequence => vte::EraseBinding::DeleteSequence,
+            EraseBinding::Tty => vte::EraseBinding::Tty,
+        });
+        terminal.set_cell_width_scale(profile.cell_width_scale);
+        terminal.set_cell_height_scale(profile.cell_height_scale);
+        terminal.set_cjk_ambiguous_width(profile.cjk_ambiguous_width);
+        let (text_blink_mode, disable_padding) = {
+            let settings = self.shared.settings.borrow();
+            (
+                settings.general.text_blink_mode.clone(),
+                settings.general.disable_padding,
+            )
+        };
+        if disable_padding {
+            terminal.remove_css_class("padded");
+        } else {
+            terminal.add_css_class("padded");
+        }
+        terminal.set_text_blink_mode(match text_blink_mode.as_str() {
+            "never" => vte::TextBlinkMode::Never,
+            "focused" => vte::TextBlinkMode::Focused,
+            "unfocused" => vte::TextBlinkMode::Unfocused,
+            _ => vte::TextBlinkMode::Always,
+        });
+
+        // Font: the system monospace font (org.gnome.desktop.interface)
+        // for use-system-font profiles, otherwise the profile font, plus
+        // this window's temporary zoom delta.
+        let mut description =
+            gtk::pango::FontDescription::from_string(&profile_font_description(profile));
+        let base_size = if description.size() > 0 {
+            description.size() as f64 / gtk::pango::SCALE as f64
+        } else {
+            DEFAULT_FONT_SIZE
+        };
+        description.set_size(
+            ((base_size + self.zoom_delta.get()).clamp(6.0, 32.0) * gtk::pango::SCALE as f64)
+                as i32,
+        );
+        terminal.set_font(Some(&description));
+
+        let palette = self.shared.palette(&profile.palette);
+        let variant = palette.variant(adw::StyleManager::default().is_dark());
+        let foreground = rgba(&variant.foreground).unwrap_or_else(|| gtk::gdk::RGBA::BLACK);
+        let mut background = rgba(&variant.background).unwrap_or_else(|| gtk::gdk::RGBA::WHITE);
+        // The window dressing paints palette background at profile
+        // opacity exactly once. VTE must not stack its own alpha over
+        // it (that double blend over an opaque window was the old
+        // near-black translucent look).
+        background.set_alpha(0.0);
+        let colors: Vec<gtk::gdk::RGBA> = variant
+            .colors
+            .iter()
+            .map(|color| rgba(color).unwrap_or(foreground))
+            .collect();
+        let color_refs: Vec<&gtk::gdk::RGBA> = colors.iter().collect();
+        terminal.set_colors(Some(&foreground), Some(&background), &color_refs);
+        terminal.set_color_cursor(variant.cursor_background.as_deref().and_then(rgba).as_ref());
+        terminal.set_color_cursor_foreground(
+            variant.cursor_foreground.as_deref().and_then(rgba).as_ref(),
+        );
+        terminal.set_color_highlight(
+            variant
+                .highlight_background
+                .as_deref()
+                .and_then(rgba)
+                .as_ref(),
+        );
+        terminal.set_color_highlight_foreground(
+            variant
+                .highlight_foreground
+                .as_deref()
+                .and_then(rgba)
+                .as_ref(),
+        );
+        if !profile.allow_bold {
+            // Current VTE no longer exposes allow-bold. Pinning the bold
+            // color to the foreground is only an approximation and is
+            // recorded as partial parity.
+            terminal.set_color_bold(Some(&foreground));
+        } else {
+            terminal.set_color_bold(None);
+        }
+    }
+
+    fn apply_settings_to_all(&self) {
+        let style = self
+            .shared
+            .settings
+            .borrow()
+            .general
+            .interface_style
+            .clone();
+        adw::StyleManager::default().set_color_scheme(match style.as_str() {
+            "light" => adw::ColorScheme::ForceLight,
+            "dark" => adw::ColorScheme::ForceDark,
+            _ => adw::ColorScheme::Default,
+        });
+        // Snapshot tabs/panes: applying settings emits GTK/VTE signals
+        // whose callbacks may close tabs/panes or borrow settings again.
+        let tabs: Vec<Rc<TabState>> = self.tabs.borrow().clone();
+        for tab in tabs {
+            let panes: Vec<Rc<Pane>> = tab.panes.borrow().values().cloned().collect();
+            for pane in panes {
+                // Reassign panes whose profile was deleted.
+                let profile_uuid = pane.profile_uuid.borrow().clone();
+                let exists = self
+                    .shared
+                    .settings
+                    .borrow()
+                    .profiles
+                    .get(&profile_uuid)
+                    .is_some();
+                if !exists {
+                    let default_uuid = self
+                        .shared
+                        .settings
+                        .borrow()
+                        .profiles
+                        .default_uuid()
+                        .to_string();
+                    *pane.profile_uuid.borrow_mut() = default_uuid;
+                }
+                self.apply_profile_to_pane(&pane);
+            }
+            tab.update_title();
+        }
+        self.update_window_title();
+        self.queue_dressing_update();
+    }
+
+    /// Recompute this window's dressing from the focused pane's profile.
+    /// All state is snapshotted and every RefCell borrow dropped before
+    /// touching GTK CSS/classes, whose callbacks may re-enter.
+    fn update_dressing(&self) {
+        let profile_uuid = self.focused_profile_uuid();
+        let profile = self.profile(&profile_uuid);
+        let palette = self.shared.palette(&profile.palette);
+        let blur_background = self.shared.settings.borrow().general.blur_background;
+        let dark = adw::StyleManager::default().is_dark();
+        let dressing = Dressing {
+            css_class: self.dressing_class.clone(),
+            colors: DressingColors::from_palette(&palette, dark),
+            opacity: profile.opacity,
+            blur_background,
+            supports_custom_properties: gtk::major_version() > 4 || gtk::minor_version() >= 16,
+            supports_backdrop_filter: gtk::major_version() > 4 || gtk::minor_version() >= 24,
+        };
+        let transparent = dressing.transparent();
+        let css = dressing.css();
+        if transparent {
+            self.window.add_css_class("transparent-background");
+        } else {
+            self.window.remove_css_class("transparent-background");
+        }
+        if blur_background {
+            self.window.add_css_class("blur-background");
+        } else {
+            self.window.remove_css_class("blur-background");
+        }
+        self.dressing_provider.load_from_string(&css);
+    }
+
+    /// Coalesce dressing updates on idle: profile/palette/opacity edits
+    /// and focus changes can arrive in bursts, and reloading CSS for
+    /// each one would flicker and risk re-entrant borrows.
+    fn queue_dressing_update(&self) {
+        if self.dressing_queued.replace(true) {
+            return;
+        }
+        let weak = WINDOWS.with(|windows| {
+            windows
+                .borrow()
+                .iter()
+                .find(|candidate| std::ptr::eq(candidate.as_ref(), self))
+                .map(Rc::downgrade)
+        });
+        let Some(weak) = weak else {
+            // Not registered yet (initial build): apply synchronously.
+            self.dressing_queued.set(false);
+            self.update_dressing();
+            return;
+        };
+        glib::idle_add_local_once(move || {
+            if let Some(state) = weak.upgrade() {
+                state.dressing_queued.set(false);
+                state.update_dressing();
+            }
+        });
+    }
+
+    fn focused_profile_uuid(&self) -> String {
+        self.selected_tab()
+            .and_then(|tab| tab.focused_pane())
+            .map(|pane| pane.profile_uuid.borrow().clone())
+            .unwrap_or_else(|| {
+                self.shared
+                    .settings
+                    .borrow()
+                    .profiles
+                    .default_uuid()
+                    .to_string()
+            })
+    }
+
+    fn create_pane(
+        self: &Rc<Self>,
+        tab: &Rc<TabState>,
+        pane_id: PaneId,
+        cwd: PathBuf,
+        explicit_command: Option<Vec<String>>,
+        profile_uuid: String,
+    ) -> Rc<Pane> {
+        let cwd = valid_cwd(&cwd);
+        let profile = self.profile(&profile_uuid);
+        let profile_uuid = profile.uuid.clone();
+        let command = command_for_profile(&profile, explicit_command);
+        let terminal = vte::Terminal::new();
+        terminal.set_mouse_autohide(true);
+        terminal.set_allow_hyperlink(true);
+        terminal.set_enable_fallback_scrolling(false);
+        terminal.set_scroll_unit_is_pixels(true);
+        terminal.set_hexpand(true);
+        terminal.set_vexpand(true);
+        terminal.set_focusable(true);
+
+        let scrolled = gtk::ScrolledWindow::builder()
+            .hscrollbar_policy(gtk::PolicyType::Never)
+            .vscrollbar_policy(gtk::PolicyType::Automatic)
+            .propagate_natural_width(true)
+            .propagate_natural_height(true)
+            .child(&terminal)
+            .build();
+        scrolled.set_hexpand(true);
+        scrolled.set_vexpand(true);
+        scrolled.set_focusable(false);
+
+        let pane = Rc::new(Pane {
+            terminal: terminal.clone(),
+            scrolled,
+            cwd: RefCell::new(cwd.clone()),
+            title: RefCell::new(String::new()),
+            profile_uuid: RefCell::new(profile_uuid),
+            command: RefCell::new(command.clone()),
+        });
+        self.apply_profile_to_pane(&pane);
+
+        let weak_tab = Rc::downgrade(tab);
+        let focus_controller = gtk::EventControllerFocus::new();
+        focus_controller.connect_enter(move |_| {
+            if let Some(tab) = weak_tab.upgrade() {
+                let in_grace = tab
+                    .window
+                    .upgrade()
+                    .map(|window| Instant::now() < window.focus_grace_until.get())
+                    .unwrap_or(false);
+                if in_grace && tab.layout.borrow().focused() != pane_id {
+                    if let Some(pane) = tab.focused_pane() {
+                        glib::timeout_add_local_once(
+                            std::time::Duration::from_millis(10),
+                            move || {
+                                pane.terminal.grab_focus();
+                            },
+                        );
+                    }
+                    return;
+                }
+                tab.focus_pane(pane_id, false);
+            }
+        });
+        terminal.add_controller(focus_controller);
+
+        let weak_tab = Rc::downgrade(tab);
+        terminal.connect_window_title_changed(move |terminal| {
+            let Some(tab) = weak_tab.upgrade() else {
+                return;
+            };
+            let pane = tab.panes.borrow().get(&pane_id).cloned();
+            if let Some(pane) = pane {
+                let ignore_title = tab
+                    .window
+                    .upgrade()
+                    .map(|window| {
+                        let general = window.shared.settings.borrow().general.clone();
+                        general.ignore_osc_title || general.disable_dynamic_title
+                    })
+                    .unwrap_or(false);
+                if ignore_title {
+                    return;
+                }
+                *pane.title.borrow_mut() = terminal
+                    .window_title()
+                    .map(|title| title.to_string())
+                    .unwrap_or_default();
+                tab.update_title();
+            }
+        });
+
+        let weak_tab = Rc::downgrade(tab);
+        terminal.connect_current_directory_uri_changed(move |terminal| {
+            let Some(tab) = weak_tab.upgrade() else {
+                return;
+            };
+            let Some(uri) = terminal.current_directory_uri() else {
+                return;
+            };
+            let uri = uri.to_string();
+            if !(uri.starts_with("file:///") || uri.starts_with("file://localhost/")) {
+                return;
+            }
+            let Some(path) = gio::File::for_uri(&uri).path() else {
+                return;
+            };
+            if !path.is_dir() {
+                return;
+            }
+            let pane = tab.panes.borrow().get(&pane_id).cloned();
+            if let Some(pane) = pane {
+                *pane.cwd.borrow_mut() = path;
+                tab.update_title();
+                if let Some(window) = tab.window.upgrade() {
+                    window.save_session();
+                }
+            }
+        });
+
+        let weak_tab = Rc::downgrade(tab);
+        terminal.connect_bell(move |terminal| {
+            let Some(tab) = weak_tab.upgrade() else {
+                return;
+            };
+            let pane = tab.panes.borrow().get(&pane_id).cloned();
+            let Some(pane) = pane else {
+                return;
+            };
+            let Some(window) = tab.window.upgrade() else {
+                return;
+            };
+            let profile_uuid = pane.profile_uuid.borrow().clone();
+            if !window.profile(&profile_uuid).visual_bell {
+                return;
+            }
+            terminal.add_css_class("visual-bell-flash");
+            let weak_terminal = terminal.downgrade();
+            glib::timeout_add_local_once(std::time::Duration::from_millis(180), move || {
+                if let Some(terminal) = weak_terminal.upgrade() {
+                    terminal.remove_css_class("visual-bell-flash");
+                }
+            });
+        });
+
+        let weak_tab = Rc::downgrade(tab);
+        terminal.connect_child_exited(move |terminal, _status| {
+            let weak_tab = weak_tab.clone();
+            let weak_terminal = terminal.downgrade();
+            glib::idle_add_local_once(move || {
+                let Some(tab) = weak_tab.upgrade() else {
+                    return;
+                };
+                let Some(window) = tab.window.upgrade() else {
+                    tab.close_pane(pane_id);
+                    return;
+                };
+                let pane = tab.panes.borrow().get(&pane_id).cloned();
+                let Some(pane) = pane else {
+                    return;
+                };
+                let profile_uuid = pane.profile_uuid.borrow().clone();
+                match window.profile(&profile_uuid).exit_action {
+                    ExitAction::Close => tab.close_pane(pane_id),
+                    ExitAction::None => {}
+                    ExitAction::Restart => {
+                        if let Some(terminal) = weak_terminal.upgrade() {
+                            let command = pane.command.borrow().clone();
+                            let argv: Vec<&str> = command.iter().map(String::as_str).collect();
+                            let cwd = pane.cwd.borrow().to_string_lossy().into_owned();
+                            terminal.spawn_async(
+                                vte::PtyFlags::DEFAULT,
+                                Some(&cwd),
+                                &argv,
+                                &[],
+                                glib::SpawnFlags::DEFAULT,
+                                || {},
+                                -1,
+                                None::<&gio::Cancellable>,
+                                |_| {},
+                            );
+                        }
+                    }
+                }
+            });
+        });
+
+        self.install_context_menu(&terminal);
+
+        let argv: Vec<&str> = command.iter().map(String::as_str).collect();
+        let cwd_string = cwd.to_string_lossy().into_owned();
+        let profile_env = format!("PTYXIS_PROFILE={}", pane.profile_uuid.borrow());
+        let version_env = format!("PTYXIS_VERSION={}", env!("CARGO_PKG_VERSION"));
+        let envv = [
+            "COLORTERM=truecolor",
+            "TERM=xterm-256color",
+            profile_env.as_str(),
+            version_env.as_str(),
+        ];
+        let weak_terminal = terminal.downgrade();
+        terminal.spawn_async(
+            vte::PtyFlags::DEFAULT,
+            Some(&cwd_string),
+            &argv,
+            &envv,
+            glib::SpawnFlags::DEFAULT,
+            || {},
+            -1,
+            None::<&gio::Cancellable>,
+            move |result| {
+                if let Err(error) = result {
+                    if let Some(terminal) = weak_terminal.upgrade() {
+                        terminal.feed(format!("\r\nFailed to start shell: {error}\r\n").as_bytes());
+                    }
+                }
+            },
+        );
+
+        pane
+    }
+
+    fn install_context_menu(&self, terminal: &vte::Terminal) {
+        let gesture = gtk::GestureClick::new();
+        gesture.set_button(3);
+        let weak_terminal = terminal.downgrade();
+        gesture.connect_pressed(move |gesture, _n_press, x, y| {
+            let Some(terminal) = weak_terminal.upgrade() else {
+                return;
+            };
+            terminal.grab_focus();
+            let menu = gio::Menu::new();
+            let edit = gio::Menu::new();
+            edit.append(Some("_Copy"), Some("win.copy"));
+            edit.append(Some("_Paste"), Some("win.paste"));
+            edit.append(Some("Select _All"), Some("win.select-all"));
+            menu.append_section(None, &edit);
+            let panes = gio::Menu::new();
+            panes.append(Some("Split _Right"), Some("win.split-right"));
+            panes.append(Some("Split _Down"), Some("win.split-down"));
+            panes.append(Some("_Equalize Panes"), Some("win.equalize-panes"));
+            panes.append(Some("_Maximize Pane"), Some("win.toggle-maximize-pane"));
+            panes.append(Some("Close Pane"), Some("win.close-pane"));
+            menu.append_section(None, &panes);
+
+            let popover = gtk::PopoverMenu::from_model(Some(&menu));
+            popover.set_has_arrow(false);
+            popover.set_parent(&terminal);
+            popover.set_pointing_to(Some(&gtk::gdk::Rectangle::new(x as i32, y as i32, 1, 1)));
+            popover.connect_closed(|popover| {
+                popover.unparent();
+            });
+            popover.popup();
+            gesture.set_state(gtk::EventSequenceState::Claimed);
+        });
+        terminal.add_controller(gesture);
+    }
+
+    fn add_tab(
+        self: &Rc<Self>,
+        layout: Layout,
+        pane_specs: Vec<(PaneId, PathBuf, Option<Vec<String>>, String)>,
+    ) {
+        let holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        holder.set_hexpand(true);
+        holder.set_vexpand(true);
+        let tab = Rc::new(TabState {
+            page: RefCell::new(None),
+            holder: holder.clone(),
+            layout: RefCell::new(layout),
+            panes: RefCell::new(HashMap::new()),
+            split_widgets: RefCell::new(HashMap::new()),
+            window: Rc::downgrade(self),
+        });
+        self.tabs.borrow_mut().push(tab.clone());
+
+        for (pane_id, cwd, command, profile_uuid) in pane_specs {
+            let pane = self.create_pane(&tab, pane_id, cwd, command, profile_uuid);
+            tab.panes.borrow_mut().insert(pane_id, pane);
+        }
+        tab.rebuild();
+
+        let insert_next = self.shared.settings.borrow().general.new_tab_position == "next";
+        let page = if insert_next {
+            match self.tab_view.selected_page() {
+                Some(selected) => {
+                    let position = self.tab_view.page_position(&selected) + 1;
+                    self.tab_view.insert(&holder, position)
+                }
+                None => self.tab_view.append(&holder),
+            }
+        } else {
+            self.tab_view.append(&holder)
+        };
+        page.set_title("Terminal");
+        let old_page = tab.page.borrow_mut().replace(page.clone());
+        drop(old_page);
+        self.tab_view.set_selected_page(&page);
+        tab.update_title();
+        if let Some(pane) = tab.focused_pane() {
+            glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                pane.terminal.grab_focus();
+            });
+        }
+        self.save_session();
+    }
+
+    fn add_fresh_tab(
+        self: &Rc<Self>,
+        cwd: PathBuf,
+        command: Option<Vec<String>>,
+        profile_uuid: String,
+    ) {
+        self.add_tab(Layout::new(), vec![(1, cwd, command, profile_uuid)]);
+    }
+
+    fn add_tab_with_profile(self: &Rc<Self>, profile_uuid: &str) {
+        let profile = self.profile(profile_uuid);
+        let inherited = self
+            .selected_tab()
+            .and_then(|tab| tab.focused_pane())
+            .map(|pane| pane.cwd.borrow().clone())
+            .unwrap_or_else(home_dir);
+        let cwd = cwd_for_profile(&profile, &inherited, None);
+        self.add_fresh_tab(cwd, None, profile.uuid);
+    }
+
+    fn add_restored_tab(self: &Rc<Self>, tab_session: TabSession) -> bool {
+        let Some((layout, panes)) = tab_session.into_layout() else {
+            return false;
+        };
+        let default_uuid = self
+            .shared
+            .settings
+            .borrow()
+            .profiles
+            .default_uuid()
+            .to_string();
+        let specs = panes
+            .into_iter()
+            .map(|(pane_id, cwd, profile_uuid)| {
+                (
+                    pane_id,
+                    valid_cwd(&cwd),
+                    None,
+                    profile_uuid.unwrap_or_else(|| default_uuid.clone()),
+                )
+            })
+            .collect();
+        self.add_tab(layout, specs);
+        true
+    }
+
+    fn close_tab(self: &Rc<Self>, tab: &Rc<TabState>) {
+        let page = tab.page.borrow().clone();
+        if let Some(page) = page {
+            self.tab_view.close_page(&page);
+        }
+    }
+
+    fn remove_tab(&self, page: &adw::TabPage) {
+        // Drop the removed TabState after releasing the borrow: dropping it
+        // destroys widgets and can re-enter tab callbacks.
+        let removed = {
+            let mut tabs = self.tabs.borrow_mut();
+            tabs.iter()
+                .position(|tab| tab.page.borrow().as_ref() == Some(page))
+                .map(|index| tabs.remove(index))
+        };
+        drop(removed);
+    }
+
+    fn save_session(self: &Rc<Self>) {
+        if !self.save_session || self.save_pending.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+            if let Some(state) = weak.upgrade() {
+                state.save_pending.set(false);
+                state.flush_session();
+            }
+        });
+    }
+
+    fn flush_session(&self) {
+        if !self.save_session {
+            return;
+        }
+        let mut tab_sessions = Vec::new();
+        for index in 0..self.tab_view.n_pages() {
+            let page = self.tab_view.nth_page(index);
+            let Some(tab) = self
+                .tabs
+                .borrow()
+                .iter()
+                .find(|tab| tab.page.borrow().as_ref() == Some(&page))
+                .cloned()
+            else {
+                continue;
+            };
+            let cwd_by_pane = tab
+                .panes
+                .borrow()
+                .iter()
+                .map(|(id, pane)| (*id, pane.cwd.borrow().clone()))
+                .collect::<HashMap<_, _>>();
+            let profile_by_pane = tab
+                .panes
+                .borrow()
+                .iter()
+                .map(|(id, pane)| (*id, pane.profile_uuid.borrow().clone()))
+                .collect::<HashMap<_, _>>();
+            let layout = tab.layout.borrow().clone();
+            tab_sessions.push(TabSession::from_layout(
+                &layout,
+                &cwd_by_pane,
+                &profile_by_pane,
+            ));
+        }
+        if tab_sessions.is_empty() {
+            return;
+        }
+        let selected = self
+            .tab_view
+            .selected_page()
+            .map(|page| self.tab_view.page_position(&page).max(0) as usize)
+            .unwrap_or(0);
+        let session = Session::new(selected, tab_sessions);
+        let path = session_path();
+        if let Some(parent) = path.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                return;
+            }
+        }
+        let Ok(json) = serde_json::to_vec_pretty(&session) else {
+            return;
+        };
+        let temporary = path.with_extension("json.tmp");
+        if std::fs::write(&temporary, json).is_ok() {
+            let _ = std::fs::rename(temporary, path);
+        }
+    }
+
+    fn apply_font_to_all(&self) {
+        let tabs: Vec<Rc<TabState>> = self.tabs.borrow().clone();
+        for tab in tabs {
+            let panes: Vec<Rc<Pane>> = tab.panes.borrow().values().cloned().collect();
+            for pane in panes {
+                self.apply_profile_to_pane(&pane);
+            }
+        }
+    }
+
+    fn apply_colors_to_all(&self) {
+        self.apply_font_to_all();
+    }
+}
+
+fn menu_button(label: &str, menu: &gio::Menu) -> gtk::MenuButton {
+    let button = gtk::MenuButton::builder()
+        .label(label)
+        .menu_model(menu)
+        .build();
+    button.add_css_class("flat");
+    button
+}
+
+fn build_window(
+    app: &adw::Application,
+    save_session: bool,
+    shared: SharedState,
+) -> Rc<WindowState> {
+    let header = adw::HeaderBar::new();
+    let window_title = adw::WindowTitle::new(APP_NAME, "");
+    header.set_title_widget(Some(&window_title));
+
+    let split_menu = gio::Menu::new();
+    split_menu.append(Some("Split _Right"), Some("win.split-right"));
+    split_menu.append(Some("Split _Down"), Some("win.split-down"));
+    split_menu.append(Some("_Equalize Panes"), Some("win.equalize-panes"));
+    split_menu.append(Some("_Maximize Pane"), Some("win.toggle-maximize-pane"));
+    split_menu.append(Some("Close Pane"), Some("win.close-pane"));
+    header.pack_start(&menu_button("Split", &split_menu));
+    let profiles_button = gtk::Button::builder()
+        .label("Profiles")
+        .tooltip_text("Switch pane profile or open a tab with a profile")
+        .build();
+    profiles_button.add_css_class("flat");
+    header.pack_start(&profiles_button);
+
+    let primary_menu = gio::Menu::new();
+    let file = gio::Menu::new();
+    file.append(Some("New _Tab"), Some("win.new-tab"));
+    file.append(Some("New _Window"), Some("win.new-window"));
+    file.append(Some("Close Tab"), Some("win.close-tab"));
+    file.append(Some("Close Window"), Some("win.close-window"));
+    primary_menu.append_section(None, &file);
+    let edit = gio::Menu::new();
+    edit.append(Some("_Copy"), Some("win.copy"));
+    edit.append(Some("_Paste"), Some("win.paste"));
+    edit.append(Some("Select _All"), Some("win.select-all"));
+    primary_menu.append_section(None, &edit);
+    let view = gio::Menu::new();
+    view.append(Some("Zoom _In"), Some("win.zoom-in"));
+    view.append(Some("Zoom _Out"), Some("win.zoom-out"));
+    view.append(Some("Reset Zoom"), Some("win.zoom-reset"));
+    view.append(Some("_Fullscreen"), Some("win.toggle-fullscreen"));
+    primary_menu.append_section(None, &view);
+    let preferences = gio::Menu::new();
+    preferences.append(Some("_Preferences"), Some("win.preferences"));
+    primary_menu.append_section(None, &preferences);
+    let help = gio::Menu::new();
+    help.append(Some("_About Ptyxis Rust"), Some("win.about"));
+    primary_menu.append_section(None, &help);
+
+    let primary_button = gtk::MenuButton::builder()
+        .icon_name("open-menu-symbolic")
+        .tooltip_text("Main Menu")
+        .menu_model(&primary_menu)
+        .build();
+    primary_button.add_css_class("flat");
+    header.pack_end(&primary_button);
+
+    let tab_view = adw::TabView::new();
+    tab_view.set_hexpand(true);
+    tab_view.set_vexpand(true);
+    let tab_bar = adw::TabBar::new();
+    tab_bar.set_view(Some(&tab_view));
+    tab_bar.set_autohide(false);
+    // Match upstream (expand-tabs defaults to false). Expanding a single
+    // tab made AdwTabBox report a negative min width on GTK 4.24.
+    tab_bar.set_expand_tabs(false);
+    let new_tab_button = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("New Tab")
+        .action_name("win.new-tab")
+        .build();
+    new_tab_button.add_css_class("flat");
+    tab_bar.set_end_action_widget(Some(&new_tab_button));
+
+    let toast_overlay = adw::ToastOverlay::new();
+    toast_overlay.set_child(Some(&tab_view));
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.add_top_bar(&tab_bar);
+    toolbar.set_content(Some(&toast_overlay));
+
+    let (default_width, default_height) = {
+        let general = shared.settings.borrow().general.clone();
+        if general.restore_window_size && general.window_width > 0 && general.window_height > 0 {
+            // Upstream stores columns x rows, not pixels; approximate the
+            // pixel size from the default monospace cell.
+            (
+                (general.window_width as i32 * 8).max(640),
+                (general.window_height as i32 * 17).max(400),
+            )
+        } else {
+            (1100, 700)
+        }
+    };
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title(APP_NAME)
+        .default_width(default_width)
+        .default_height(default_height)
+        .content(&toolbar)
+        .build();
+    // Per-window dressing: unique class + provider at upstream's
+    // priority (USER + 1) so palette colors win over the desktop theme
+    // for this window only.
+    static DRESSING_SEQUENCE: AtomicUsize = AtomicUsize::new(0);
+    let dressing_class = format!(
+        "window-dressing-{}",
+        DRESSING_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1
+    );
+    window.add_css_class("ptyxis-rust-window");
+    window.add_css_class(&dressing_class);
+    let dressing_provider = gtk::CssProvider::new();
+    if let Some(display) = gtk::gdk::Display::default() {
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &dressing_provider,
+            gtk::STYLE_PROVIDER_PRIORITY_USER + 1,
+        );
+    }
+
+    let state = Rc::new(WindowState {
+        app: app.clone(),
+        window: window.clone(),
+        tab_view: tab_view.clone(),
+        window_title,
+        tabs: RefCell::new(Vec::new()),
+        shared,
+        preferences: RefCell::new(None),
+        toast_overlay,
+        dressing_provider,
+        dressing_class,
+        dressing_queued: Cell::new(false),
+        zoom_delta: Cell::new(0.0),
+        save_session,
+        save_pending: Cell::new(false),
+        // GTK may move focus to the first pane while a new window is being
+        // mapped/activated. During this short startup window the layout
+        // model (restored focus or the new split pane) wins.
+        focus_grace_until: Cell::new(Instant::now() + std::time::Duration::from_secs(2)),
+    });
+
+    install_actions(&state);
+    install_window_handlers(&state);
+    {
+        let weak = Rc::downgrade(&state);
+        profiles_button.connect_clicked(move |button| {
+            if let Some(state) = weak.upgrade() {
+                present_profile_menu(&state, button);
+            }
+        });
+    }
+    state.apply_settings_to_all();
+    WINDOWS.with(|windows| windows.borrow_mut().push(state.clone()));
+    let weak = Rc::downgrade(&state);
+    state.window.connect_destroy(move |_| {
+        if let Some(state) = weak.upgrade() {
+            if let Some(display) = gtk::gdk::Display::default() {
+                gtk::style_context_remove_provider_for_display(&display, &state.dressing_provider);
+            }
+            // Drop removed window states outside the borrow; destroying
+            // their widgets can re-enter this handler.
+            let removed = WINDOWS.with(|windows| {
+                let mut windows = windows.borrow_mut();
+                let mut removed = Vec::new();
+                windows.retain(|candidate| {
+                    if std::ptr::eq(candidate.as_ref(), state.as_ref()) {
+                        removed.push(candidate.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                removed
+            });
+            drop(removed);
+        }
+    });
+    state
+}
+
+fn present_profile_menu(state: &Rc<WindowState>, button: &gtk::Button) {
+    let popover = gtk::Popover::new();
+    popover.set_parent(button);
+    let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+    content.set_margin_top(6);
+    content.set_margin_bottom(6);
+    content.set_margin_start(6);
+    content.set_margin_end(6);
+
+    let profiles = state.shared.settings.borrow().profiles.profiles().to_vec();
+    let current = state.focused_profile_uuid();
+    let label = gtk::Label::new(Some("Current Pane Profile"));
+    label.set_xalign(0.0);
+    label.add_css_class("heading");
+    content.append(&label);
+    for profile in &profiles {
+        let title = if profile.uuid == current {
+            format!("✓ {}", profile.label)
+        } else {
+            profile.label.clone()
+        };
+        let row = gtk::Button::with_label(&title);
+        row.set_halign(gtk::Align::Fill);
+        let weak = Rc::downgrade(state);
+        let uuid = profile.uuid.clone();
+        let popover_weak = popover.downgrade();
+        row.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+                    *pane.profile_uuid.borrow_mut() = uuid.clone();
+                    state.apply_profile_to_pane(&pane);
+                    state.queue_dressing_update();
+                    state.save_session();
+                }
+            }
+            if let Some(popover) = popover_weak.upgrade() {
+                popover.popdown();
+            }
+        });
+        content.append(&row);
+    }
+
+    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let label = gtk::Label::new(Some("New Tab with Profile"));
+    label.set_xalign(0.0);
+    label.add_css_class("heading");
+    content.append(&label);
+    for profile in &profiles {
+        let row = gtk::Button::with_label(&profile.label);
+        row.set_halign(gtk::Align::Fill);
+        let weak = Rc::downgrade(state);
+        let uuid = profile.uuid.clone();
+        let popover_weak = popover.downgrade();
+        row.connect_clicked(move |_| {
+            if let Some(state) = weak.upgrade() {
+                state.add_tab_with_profile(&uuid);
+            }
+            if let Some(popover) = popover_weak.upgrade() {
+                popover.popdown();
+            }
+        });
+        content.append(&row);
+    }
+
+    content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    let preferences = gtk::Button::with_label("Preferences…");
+    let weak = Rc::downgrade(state);
+    let popover_weak = popover.downgrade();
+    preferences.connect_clicked(move |_| {
+        if let Some(state) = weak.upgrade() {
+            present_preferences(&state, None);
+        }
+        if let Some(popover) = popover_weak.upgrade() {
+            popover.popdown();
+        }
+    });
+    content.append(&preferences);
+
+    popover.set_child(Some(&content));
+    popover.connect_closed(|popover| popover.unparent());
+    popover.popup();
+}
+
+fn switch_all_panes_to_profile(uuid: &str) {
+    let windows: Vec<Rc<WindowState>> = WINDOWS.with(|windows| windows.borrow().clone());
+    for window in windows {
+        let tabs: Vec<Rc<TabState>> = window.tabs.borrow().clone();
+        for tab in tabs {
+            let panes: Vec<Rc<Pane>> = tab.panes.borrow().values().cloned().collect();
+            for pane in panes {
+                *pane.profile_uuid.borrow_mut() = uuid.to_string();
+            }
+        }
+        window.apply_settings_to_all();
+        window.save_session();
+    }
+}
+
+fn present_preferences(state: &Rc<WindowState>, page: Option<&str>) {
+    let existing = state.preferences.borrow().clone();
+    if let Some(window) = existing {
+        if let Some(page) = page {
+            window.set_visible_page_name(page);
+        }
+        window.present();
+        return;
+    }
+    let weak = Rc::downgrade(state);
+    let shared = state.shared.clone();
+    let on_change: Rc<dyn Fn()> = Rc::new(move || {
+        // Apply Installed Ptyxis Theme asks every pane in every window to
+        // switch to the imported default profile.
+        if let Some(uuid) = shared.take_pending_profile() {
+            switch_all_panes_to_profile(&uuid);
+            return;
+        }
+        if let Some(state) = weak.upgrade() {
+            state.apply_settings_to_all();
+            state.save_session();
+        }
+    });
+    let window =
+        preferences::present_preferences(&state.window, state.shared.clone(), on_change, page);
+    let weak = Rc::downgrade(state);
+    window.connect_close_request(move |_| {
+        if let Some(state) = weak.upgrade() {
+            *state.preferences.borrow_mut() = None;
+            schedule_malloc_trim();
+        }
+        glib::Propagation::Proceed
+    });
+    *state.preferences.borrow_mut() = Some(window);
+}
+
+fn action<F>(
+    name: &str,
+    weak_state: Weak<WindowState>,
+    handler: F,
+) -> gio::ActionEntry<adw::ApplicationWindow>
+where
+    F: Fn(&Rc<WindowState>) + 'static,
+{
+    gio::ActionEntry::builder(name)
+        .activate(move |_, _, _| {
+            if let Some(state) = weak_state.upgrade() {
+                handler(&state);
+            }
+        })
+        .build()
+}
+
+fn install_actions(state: &Rc<WindowState>) {
+    let weak = Rc::downgrade(state);
+    state.window.add_action_entries([
+        action("new-tab", weak.clone(), |state| {
+            let uuid = state.focused_profile_uuid();
+            state.add_tab_with_profile(&uuid);
+        }),
+        action("new-window", weak.clone(), |state| {
+            let cwd = state
+                .selected_tab()
+                .and_then(|tab| tab.focused_pane())
+                .map(|pane| pane.cwd.borrow().clone())
+                .unwrap_or_else(home_dir);
+            let uuid = state.focused_profile_uuid();
+            let profile = state.profile(&uuid);
+            let cwd = cwd_for_profile(&profile, &cwd, None);
+            let new_state = build_window(&state.app, false, state.shared.clone());
+            new_state.add_fresh_tab(cwd, None, uuid);
+            new_state.window.present();
+        }),
+        action("close-tab", weak.clone(), |state| {
+            if let Some(tab) = state.selected_tab() {
+                state.close_tab(&tab);
+            }
+        }),
+        action("close-window", weak.clone(), |state| {
+            state.window.close();
+        }),
+        action("split-right", weak.clone(), |state| {
+            if let Some(tab) = state.selected_tab() {
+                tab.split_focused(SplitOrientation::Horizontal);
+            }
+        }),
+        action("split-down", weak.clone(), |state| {
+            if let Some(tab) = state.selected_tab() {
+                tab.split_focused(SplitOrientation::Vertical);
+            }
+        }),
+        action("close-pane", weak.clone(), |state| {
+            if let Some(tab) = state.selected_tab() {
+                let focused = tab.layout.borrow().focused();
+                tab.close_pane(focused);
+            }
+        }),
+        action("focus-next-pane", weak.clone(), |state| {
+            if let Some(tab) = state.selected_tab() {
+                let pane = tab.layout.borrow_mut().focus_next();
+                if tab.layout.borrow().maximized().is_some() {
+                    tab.rebuild();
+                }
+                tab.focus_pane(pane, true);
+            }
+        }),
+        action("focus-previous-pane", weak.clone(), |state| {
+            if let Some(tab) = state.selected_tab() {
+                let pane = tab.layout.borrow_mut().focus_previous();
+                if tab.layout.borrow().maximized().is_some() {
+                    tab.rebuild();
+                }
+                tab.focus_pane(pane, true);
+            }
+        }),
+        action("equalize-panes", weak.clone(), |state| {
+            if let Some(tab) = state.selected_tab() {
+                tab.layout.borrow_mut().equalize();
+                tab.layout.borrow_mut().clear_maximized();
+                tab.rebuild();
+                if let Some(pane) = tab.focused_pane() {
+                    pane.terminal.grab_focus();
+                }
+                state.save_session();
+            }
+        }),
+        action("toggle-maximize-pane", weak.clone(), |state| {
+            if let Some(tab) = state.selected_tab() {
+                tab.layout.borrow_mut().toggle_maximized();
+                tab.rebuild();
+                if let Some(pane) = tab.focused_pane() {
+                    glib::timeout_add_local_once(
+                        std::time::Duration::from_millis(50),
+                        move || {
+                            pane.terminal.grab_focus();
+                        },
+                    );
+                }
+                state.save_session();
+            }
+        }),
+        action("copy", weak.clone(), |state| {
+            if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+                if pane.terminal.has_selection() {
+                    pane.terminal.copy_clipboard_format(vte::Format::Text);
+                    let toast_on_copy =
+                        state.shared.settings.borrow().general.toast_on_copy_clipboard;
+                    if toast_on_copy {
+                        state
+                            .toast_overlay
+                            .add_toast(adw::Toast::new("Copied to clipboard"));
+                    }
+                }
+            }
+        }),
+        action("paste", weak.clone(), |state| {
+            if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+                pane.terminal.paste_clipboard();
+                pane.terminal.grab_focus();
+            }
+        }),
+        action("select-all", weak.clone(), |state| {
+            if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+                pane.terminal.select_all();
+                pane.terminal.grab_focus();
+            }
+        }),
+        action("zoom-in", weak.clone(), |state| {
+            state.zoom_delta.set((state.zoom_delta.get() + 1.0).min(22.0));
+            state.apply_font_to_all();
+        }),
+        action("zoom-out", weak.clone(), |state| {
+            state.zoom_delta.set((state.zoom_delta.get() - 1.0).max(-4.0));
+            state.apply_font_to_all();
+        }),
+        action("zoom-reset", weak.clone(), |state| {
+            state.zoom_delta.set(0.0);
+            state.apply_font_to_all();
+        }),
+        action("preferences", weak.clone(), |state| {
+            present_preferences(state, None);
+        }),
+        action("toggle-fullscreen", weak.clone(), |state| {
+            if state.window.is_fullscreen() {
+                state.window.unfullscreen();
+            } else {
+                state.window.fullscreen();
+            }
+        }),
+        action("about", weak, |state| {
+            let about = adw::AboutWindow::builder()
+                .application_name(APP_NAME)
+                .application_icon("utilities-terminal")
+                .version(env!("CARGO_PKG_VERSION"))
+                .developer_name("Ptyxis Rust contributors")
+                .license_type(gtk::License::Gpl30)
+                .comments("Phase 2 Rust rewrite using GTK4, libadwaita, and VTE, with profiles, palettes, preferences, and one-click apply of the installed Ptyxis theme. Full upstream parity is in progress; see docs/PARITY.md.")
+                .transient_for(&state.window)
+                .build();
+            about.present();
+        }),
+    ]);
+
+    let weak = Rc::downgrade(state);
+    state
+        .window
+        .add_action_entries([gio::ActionEntry::builder("set-pane-profile")
+            .parameter_type(Some(glib::VariantTy::STRING))
+            .activate(move |_, _, parameter| {
+                let Some(uuid) = parameter.and_then(|value| value.get::<String>()) else {
+                    return;
+                };
+                if let Some(state) = weak.upgrade() {
+                    if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+                        *pane.profile_uuid.borrow_mut() = uuid;
+                        state.apply_profile_to_pane(&pane);
+                        state.save_session();
+                    }
+                }
+            })
+            .build()]);
+    let weak = Rc::downgrade(state);
+    state
+        .window
+        .add_action_entries([gio::ActionEntry::builder("new-tab-with-profile")
+            .parameter_type(Some(glib::VariantTy::STRING))
+            .activate(move |_, _, parameter| {
+                let Some(uuid) = parameter.and_then(|value| value.get::<String>()) else {
+                    return;
+                };
+                if let Some(state) = weak.upgrade() {
+                    state.add_tab_with_profile(&uuid);
+                }
+            })
+            .build()]);
+}
+
+fn install_window_handlers(state: &Rc<WindowState>) {
+    let weak = Rc::downgrade(state);
+    state.tab_view.connect_close_page(move |tab_view, page| {
+        if let Some(state) = weak.upgrade() {
+            state.remove_tab(page);
+            tab_view.close_page_finish(page, true);
+            schedule_malloc_trim();
+            if tab_view.n_pages() == 0 {
+                state.window.close();
+            } else {
+                state.save_session();
+                state.update_window_title();
+                if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+                    glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                        pane.terminal.grab_focus();
+                    });
+                }
+            }
+        } else {
+            tab_view.close_page_finish(page, true);
+        }
+        glib::Propagation::Stop
+    });
+
+    let weak = Rc::downgrade(state);
+    state.tab_view.connect_selected_page_notify(move |_| {
+        if let Some(state) = weak.upgrade() {
+            state.update_window_title();
+            state.queue_dressing_update();
+            if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+                glib::idle_add_local_once(move || {
+                    pane.terminal.grab_focus();
+                });
+            }
+            state.save_session();
+        }
+    });
+
+    let weak = Rc::downgrade(state);
+    state.window.connect_map(move |_| {
+        if let Some(state) = weak.upgrade() {
+            if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+                glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                    pane.terminal.grab_focus();
+                });
+            }
+        }
+    });
+
+    let weak = Rc::downgrade(state);
+    state.window.connect_close_request(move |_window| {
+        if let Some(state) = weak.upgrade() {
+            let restore_window_size = state.shared.settings.borrow().general.restore_window_size;
+            if restore_window_size {
+                if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+                    let columns = pane.terminal.column_count().max(0) as u32;
+                    let rows = pane.terminal.row_count().max(0) as u32;
+                    let mut settings = state.shared.settings.borrow_mut();
+                    settings.general.window_width = columns;
+                    settings.general.window_height = rows;
+                    settings.save_general();
+                }
+            }
+            state.flush_session();
+        }
+        glib::Propagation::Proceed
+    });
+
+    let weak = Rc::downgrade(state);
+    adw::StyleManager::default().connect_dark_notify(move |_| {
+        if let Some(state) = weak.upgrade() {
+            state.apply_colors_to_all();
+            state.queue_dressing_update();
+        }
+    });
+}
+
+fn install_accelerators(app: &adw::Application) {
+    // Preserve upstream Ptyxis defaults where Phase 1 implements the action.
+    // Split-pane actions are new; Ctrl+Shift combinations avoid taking over
+    // ordinary shell editing keys such as Ctrl+C, Ctrl+D, and Ctrl+W.
+    let accels: &[(&str, &[&str])] = &[
+        ("win.new-tab", &["<Ctrl><Shift>t"]),
+        ("win.new-window", &["<Ctrl><Shift>n"]),
+        ("win.close-tab", &["<Ctrl><Shift>w"]),
+        ("win.close-window", &["<Ctrl><Shift>q"]),
+        ("win.copy", &["<Ctrl><Shift>c"]),
+        ("win.paste", &["<Ctrl><Shift>v"]),
+        ("win.select-all", &["<Ctrl><Shift>a"]),
+        ("win.split-right", &["<Ctrl><Shift>d"]),
+        ("win.split-down", &["<Ctrl><Shift>e"]),
+        ("win.close-pane", &["<Ctrl><Shift>x"]),
+        ("win.focus-next-pane", &["<Ctrl><Alt>Tab"]),
+        ("win.focus-previous-pane", &["<Ctrl><Alt><Shift>Tab"]),
+        ("win.equalize-panes", &["<Ctrl><Shift>0"]),
+        ("win.toggle-maximize-pane", &["<Ctrl><Shift>Return"]),
+        ("win.zoom-in", &["<Ctrl>plus", "<Ctrl>equal"]),
+        ("win.zoom-out", &["<Ctrl>minus"]),
+        ("win.zoom-reset", &["<Ctrl>0"]),
+        ("win.toggle-fullscreen", &["F11"]),
+        ("win.preferences", &["<Ctrl>comma"]),
+    ];
+    for (action, shortcuts) in accels {
+        app.set_accels_for_action(action, shortcuts);
+    }
+}
+
+fn env_usize(name: &str) -> Option<usize> {
+    std::env::var(name).ok()?.parse().ok()
+}
+
+fn apply_benchmark_shape(state: &Rc<WindowState>) {
+    // Deterministic shape hooks for scripts/benchmark.sh. They use the same
+    // actions as the UI and are inert unless explicitly requested.
+    let panes = env_usize("PTYXIS_RUST_BENCH_PANES")
+        .unwrap_or(1)
+        .clamp(1, 16);
+    let tabs = env_usize("PTYXIS_RUST_BENCH_TABS")
+        .unwrap_or(1)
+        .clamp(1, 16);
+    for index in 1..panes {
+        let action = if index % 2 == 1 {
+            "split-right"
+        } else {
+            "split-down"
+        };
+        let detailed_action = format!("win.{action}");
+        let result = <adw::ApplicationWindow as gtk::prelude::WidgetExt>::activate_action(
+            &state.window,
+            &detailed_action,
+            None,
+        );
+        if std::env::var_os("PTYXIS_RUST_STARTUP_LOG").is_some() {
+            eprintln!("ptyxis-rust benchmark action {action}: {result:?}");
+        }
+    }
+    for _ in 1..tabs {
+        let result = <adw::ApplicationWindow as gtk::prelude::WidgetExt>::activate_action(
+            &state.window,
+            "win.new-tab",
+            None,
+        );
+        if std::env::var_os("PTYXIS_RUST_STARTUP_LOG").is_some() {
+            eprintln!("ptyxis-rust benchmark action new-tab: {result:?}");
+        }
+    }
+    if let Some(delay_ms) = env_usize("PTYXIS_RUST_EXIT_AFTER_MS") {
+        let app = state.app.clone();
+        glib::timeout_add_local_once(
+            std::time::Duration::from_millis(delay_ms as u64),
+            move || {
+                app.quit();
+            },
+        );
+    }
+}
+
+fn main() -> glib::ExitCode {
+    let started = Instant::now();
+    let options = match parse_options() {
+        ParseResult::Run(options) => options,
+        ParseResult::Exit(code) => return glib::ExitCode::from(code as u8),
+    };
+    if let Some(path) = &options.import_palette {
+        return match import_palette(path, &user_palette_dir()) {
+            Ok(palette) => {
+                println!(
+                    "Imported palette {} ({}) into {}",
+                    palette.name,
+                    palette.id,
+                    user_palette_dir().display()
+                );
+                glib::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("ptyxis-rust: failed to import palette: {error}");
+                glib::ExitCode::from(1)
+            }
+        };
+    }
+    if options.apply_theme {
+        let mut settings = match AppSettings::load() {
+            Ok(settings) => settings,
+            Err(error) => {
+                eprintln!("ptyxis-rust: failed to load settings: {error}");
+                return glib::ExitCode::from(1);
+            }
+        };
+        // Load the full catalog first (including palettes read in memory
+        // from the installed Ptyxis binary) so the upstream palette can be
+        // validated before any setting changes.
+        let installed = discover_installed_palettes();
+        let installed_source = installed.source.clone();
+        let discovery_notes = installed.notes.clone();
+        let mut catalog = PaletteCatalog::new();
+        catalog.load_discovered_full(
+            &user_palette_dir(),
+            &installed_palette_dirs(),
+            installed.palettes,
+            installed.source,
+            installed.notes,
+        );
+        let available: std::collections::HashSet<String> = catalog
+            .palettes()
+            .iter()
+            .map(|palette| palette.id.clone())
+            .collect();
+        let result = settings.apply_upstream_theme(&|id| available.contains(id));
+        return match result {
+            Ok(report) => {
+                // Migrate the saved session so the next launch restores
+                // panes on the applied profile, not the pre-apply one
+                // (the GUI apply path switches live panes instead).
+                if let Some(mut session) = load_session() {
+                    if session.remap_all_profiles(&report.profile_uuid) > 0 {
+                        let path = session_path();
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(json) = serde_json::to_vec_pretty(&session) {
+                            let _ = std::fs::write(&path, json);
+                        }
+                    }
+                }
+                let palette_name = catalog
+                    .get(&report.palette_id)
+                    .map(|palette| palette.name.clone())
+                    .unwrap_or_else(|| report.palette_id.clone());
+                println!("{}", report.summary(&palette_name));
+                match &installed_source {
+                    Some(source) => println!(
+                        "Read {} palette(s) from the installed Ptyxis binary at {} (in memory, read-only; nothing was copied).",
+                        catalog.installed_count(),
+                        source.display()
+                    ),
+                    None => println!(
+                        "No palettes were read from an installed Ptyxis binary."
+                    ),
+                }
+                println!(
+                    "Window dressing (titlebar/selected tab/popover/bell/scarf colors, transparency and blur) follows the applied theme."
+                );
+                glib::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("ptyxis-rust: failed to apply installed Ptyxis theme: {error}");
+                for note in &discovery_notes {
+                    eprintln!("ptyxis-rust: palette discovery: {note}");
+                }
+                glib::ExitCode::from(1)
+            }
+        };
+    }
+    if options.import_upstream {
+        let mut settings = match AppSettings::load() {
+            Ok(settings) => settings,
+            Err(error) => {
+                eprintln!("ptyxis-rust: failed to load settings: {error}");
+                return glib::ExitCode::from(1);
+            }
+        };
+        let result = settings.import_upstream_profiles();
+        return match result {
+            Ok(report) => {
+                println!("{}", report.summary());
+                glib::ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("ptyxis-rust: failed to import Ptyxis profiles: {error}");
+                glib::ExitCode::from(1)
+            }
+        };
+    }
+
+    let settings = match AppSettings::load() {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("ptyxis-rust: failed to load settings: {error}");
+            return glib::ExitCode::from(1);
+        }
+    };
+    let shared = SharedState::new(settings);
+    // A CLI `--apply-ptyxis-theme` while the GUI is running changes the
+    // default profile externally. Reload settings and switch live panes
+    // instead of keeping (and later re-persisting) the stale profile.
+    {
+        let app_settings = shared.settings.borrow().app_settings();
+        let shared_watch = shared.clone();
+        app_settings.connect_changed(Some("default-profile-uuid"), move |settings, _| {
+            let new_uuid = settings.string("default-profile-uuid").to_string();
+            if new_uuid.is_empty()
+                || shared_watch.settings.borrow().profiles.default_uuid() == new_uuid
+            {
+                return;
+            }
+            if let Ok(reloaded) = AppSettings::load() {
+                *shared_watch.settings.borrow_mut() = reloaded;
+            }
+            shared_watch.ensure_palettes_loaded();
+            switch_all_panes_to_profile(&new_uuid);
+        });
+        // Keep the Settings object alive for the process lifetime.
+        std::mem::forget(app_settings);
+    }
+    let options = Rc::new(options);
+    let mut builder = adw::Application::builder().application_id(APP_ID);
+    if options.standalone {
+        builder = builder.flags(gio::ApplicationFlags::NON_UNIQUE);
+    }
+    let app = builder.build();
+    install_accelerators(&app);
+
+    let first_activation = Rc::new(Cell::new(true));
+    app.connect_activate(move |app| {
+        if let Some(display) = gtk::gdk::Display::default() {
+            let provider = gtk::CssProvider::new();
+            provider.load_from_string(
+                "scrollbar.overlay-indicator.vertical range.vertical trough slider { outline-width: 0; }",
+            );
+            gtk::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
+        if !first_activation.replace(false) {
+            if let Some(window) = app.active_window() {
+                window.present();
+            }
+            return;
+        }
+
+        let restore_enabled =
+            options.restore_session && shared.settings.borrow().general.restore_session;
+        let save_session = restore_enabled
+            && options.command.is_empty()
+            && options.working_directory.is_none()
+            && options.tab_with_profile.is_none();
+        let state = build_window(app, save_session, shared.clone());
+        let cwd = options
+            .working_directory
+            .clone()
+            .map(|path| valid_cwd(&path))
+            .unwrap_or_else(home_dir);
+
+        let restored = if restore_enabled
+            && options.command.is_empty()
+            && options.working_directory.is_none()
+            && options.tab_with_profile.is_none()
+        {
+            load_session()
+        } else {
+            None
+        };
+
+        if let Some(session) = restored {
+            let selected = session.selected_tab;
+            let mut restored_any = false;
+            for tab in session.tabs {
+                restored_any |= state.add_restored_tab(tab);
+            }
+            if !restored_any {
+                let uuid = state.focused_profile_uuid();
+                let profile = state.profile(&uuid);
+                state.add_fresh_tab(initial_cwd_for_profile(&profile, &cwd), None, uuid);
+            } else if let Some(page) = state
+                .tab_view
+                .nth_page(selected.min(state.tab_view.n_pages().saturating_sub(1) as usize) as i32)
+                .into()
+            {
+                state.tab_view.set_selected_page(&page);
+            }
+        } else {
+            let uuid = options
+                .tab_with_profile
+                .clone()
+                .unwrap_or_else(|| state.focused_profile_uuid());
+            let profile = state.profile(&uuid);
+            let cwd = if options.working_directory.is_some() {
+                cwd
+            } else {
+                initial_cwd_for_profile(&profile, &cwd)
+            };
+            let command = if options.command.is_empty() {
+                None
+            } else {
+                Some(options.command.clone())
+            };
+            state.add_fresh_tab(cwd, command, profile.uuid);
+        }
+
+        apply_benchmark_shape(&state);
+        if options.open_preferences || std::env::var_os("PTYXIS_RUST_OPEN_PREFERENCES").is_some() {
+            let page = options
+                .preferences_page
+                .clone()
+                .or_else(|| std::env::var("PTYXIS_RUST_PREFERENCES_PAGE").ok());
+            present_preferences(&state, page.as_deref());
+        }
+
+        if std::env::var_os("PTYXIS_RUST_STARTUP_LOG").is_some() {
+            let started = started;
+            state.window.add_tick_callback(move |_, _| {
+                eprintln!(
+                    "ptyxis-rust first-frame-ms={:.3}",
+                    started.elapsed().as_secs_f64() * 1000.0
+                );
+                glib::ControlFlow::Break
+            });
+        }
+        state.window.present();
+        if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+            glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                pane.terminal.grab_focus();
+            });
+        }
+    });
+
+    // Options were parsed above; do not let GTK reinterpret a user command.
+    app.run_with_args(&["ptyxis-rust"])
+}

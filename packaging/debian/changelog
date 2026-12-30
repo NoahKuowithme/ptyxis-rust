@@ -1,0 +1,103 @@
+ptyxis-rust (0.2.6) unstable; urgency=medium
+
+  * Fix apply-theme leaving the old profile in effect: CLI apply now
+    migrates the saved session to the applied profile, and a running
+    GUI watches for external default-profile changes (CLI apply),
+    reloads settings, and switches live panes instead of keeping and
+    re-persisting the stale profile. Apply verifies the applied
+    profile actually became the default.
+  * Regression coverage: same-UUID customized (nord) default profile
+    collision in unit tests and the QA matrix (7.5), asserting the
+    default and session switch to the applied palette/opacity.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Wed, 30 Dec 2026 18:40:00 +0800
+
+ptyxis-rust (0.2.5) unstable; urgency=medium
+
+  * Fix installed palette discovery: gnome.compile_resources names the
+    ELF section .gresource.ptyxis (after the c_name), not .gresource,
+    so --apply-ptyxis-theme could not resolve built-in palettes.
+    Section matching now accepts .gresource and .gresource.*, tries
+    every matching section, and falls back to scanning for the
+    GResource blob magic when section headers are stripped.
+  * QA matrix gains a realistic fake-upstream fixture (objcopy
+    .gresource.ptyxis section + fake schema/keyfile) covering
+    discovery, apply, and idempotency.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Wed, 30 Dec 2026 17:45:00 +0800
+
+ptyxis-rust (0.2.4) unstable; urgency=medium
+
+  * Fix backdrop (unfocused) header/tab strip turning white: backdrop
+    and accent colors now use GTK CSS mix() semantics (factor weights
+    the second color) instead of the upstream C helper semantics.
+    Bell/superuser/remote derivations keep the C helper formula.
+  * Add docs/QA.md and scripts/qa-matrix.py: a rerunnable VM
+    functional matrix (CLI, tabs, split, session, preferences,
+    dressing pixels, shortcuts, multi-window, warning counts).
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Wed, 30 Dec 2026 17:30:00 +0800
+
+ptyxis-rust (0.2.3) unstable; urgency=medium
+
+  * Window dressing: each window derives CSS from the focused pane's
+    profile palette, opacity, and light/dark face. The window itself is
+    painted alpha(palette background, opacity) with transparent
+    intermediate containers and VTE background, so translucency no
+    longer stacks over an opaque window and turns black. Header and
+    tab strip use titlebar colors, selected tab/popover/banner/visual
+    bell/accent/superuser/remote colors follow explicit palette keys or
+    upstream-equivalent shade/mix derivations, and opacity below 1
+    adds the transparent-background class. Blur sends
+    backdrop-filter: blur(24px) on GTK 4.24+ (compositor permitting).
+  * Header buttons are flat, terminal padding matches upstream
+    (7px 6px 3px 6px, removable with Disable Padding), and the
+    Split/Profiles header entries are kept.
+  * System font profiles now read org.gnome.desktop.interface
+    monospace-font-name (family and size) instead of forcing the
+    Monospace family; the apply-theme report shows the actual font.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Wed, 30 Dec 2026 17:10:00 +0800
+
+ptyxis-rust (0.2.2) unstable; urgency=medium
+
+  * Apply the installed Ptyxis theme in one click (Preferences ->
+    Appearance, or --apply-ptyxis-theme): palettes built into the
+    installed Ptyxis binary are read in memory from its ELF .gresource
+    section (read-only, never copied or redistributed) and merged into
+    the palette selector; the upstream default profile and supported
+    appearance settings (palette, opacity, font, cursor, bell,
+    scrollback, interface style, scrollbar policy, text blink) are
+    imported with the existing merged/copied/idempotent semantics,
+    selected as default, and applied to every current pane in the GUI.
+    A missing install or unresolvable palette changes nothing and is
+    reported. Window dressing colors are not applied yet.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Wed, 30 Dec 2026 16:45:00 +0800
+
+ptyxis-rust (0.2.1) unstable; urgency=medium
+
+  * Bug-fix release: fix a crash when importing profiles from the
+    Preferences window (RefCell borrow held across a callback), and
+    remove the same borrow-across-callback pattern from profile
+    duplicate/delete, tab/pane apply paths and teardown.
+  * Profile import now merges the upstream default profile into a
+    pristine factory default instead of silently skipping it on UUID
+    collision; customized collisions become idempotent "(Imported)"
+    copies and are never overwritten.
+  * Preferences pages are built once and refreshed locally instead of
+    rebuilding all three pages on every change.
+  * Add Debian packaging: desktop entry with New Window and
+    Preferences actions, original split-pane icon, and AppStream
+    metainfo so KDE Discover/Kickoff can present the application.
+    Installs side by side with the original Ptyxis.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Wed, 30 Dec 2026 16:30:00 +0800
+
+ptyxis-rust (0.2.0) unstable; urgency=medium
+
+  * Profiles with per-pane assignment, palette parser/selector/import,
+    and an AdwPreferencesWindow (General, Appearance, Profiles).
+  * Tabs and recursive split panes, session layout save/restore.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Wed, 30 Dec 2026 15:45:00 +0800
