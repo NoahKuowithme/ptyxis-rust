@@ -1,3 +1,16 @@
+ptyxis-rust (0.2.11) unstable; urgency=medium
+
+  * Fix Meta+Return re-activation on KDE: a custom shortcut bound to
+    a bare command carries no xdg-activation token, so present() was
+    stopped by KWin focus-stealing prevention. The primary instance
+    now also reads XDG_ACTIVATION_TOKEN/DESKTOP_STARTUP_ID from the
+    second launch's environment, and when no token arrives asks KWin
+    over its scripting D-Bus API to activate the existing window
+    (switches virtual desktop, grants focus). Re-activation is logged
+    to stderr/journal with token presence for diagnosis.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Thu, 31 Dec 2026 23:50:00 +0800
+
 ptyxis-rust (0.2.10) unstable; urgency=medium
 
   * Single instance: a second launch (e.g. Meta+Return bound to the

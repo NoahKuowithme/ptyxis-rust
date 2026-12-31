@@ -2547,13 +2547,89 @@ fn apply_benchmark_shape(state: &Rc<WindowState>) {
 /// the xdg-activation token forwarded from the second launch; handing
 /// it to the window before present() is what lets KWin switch desktop
 /// and grant focus instead of only marking the window urgent.
+/// KWin focus fallback: a KDE custom shortcut bound to a bare command
+/// (`ptyxis-rust`) carries no xdg-activation token, so present() alone
+/// is stopped by KWin focus-stealing prevention and the window only
+/// gets marked urgent. Ask KWin itself, over its scripting D-Bus API,
+/// to activate our window; a compositor-initiated activation is not
+/// subject to focus-stealing prevention and switches virtual desktop.
+fn kwin_activate_window() {
+    std::thread::spawn(|| {
+        let script = "\
+const wins = workspace.windowList ? workspace.windowList() : workspace.clientList();
+for (const w of wins) {
+    const cls = (w.resourceClass || \"\").toLowerCase();
+    const name = (w.resourceName || \"\").toLowerCase();
+    if (cls.includes(\"ptyxis\") || name.includes(\"ptyxis\")) {
+        w.minimized = false;
+        workspace.activeWindow = w;
+        break;
+    }
+}
+";
+        let dir = glib::user_cache_dir().join(APP_ID);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = dir.join("kwin-activate.js");
+        if std::fs::write(&path, script).is_err() {
+            return;
+        }
+        let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
+        else {
+            return;
+        };
+        let plugin = "ptyxis-rust-activate";
+        let call = |object: &str, iface: &str, method: &str, params: Option<&glib::Variant>| {
+            conn.call_sync(
+                Some("org.kde.KWin"),
+                object,
+                iface,
+                method,
+                params,
+                None,
+                gio::DBusCallFlags::NONE,
+                1000,
+                None::<&gio::Cancellable>,
+            )
+        };
+        let loaded = call(
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+            "loadScript",
+            Some(&(path.to_string_lossy().as_ref(), plugin).to_variant()),
+        );
+        if let Ok(reply) = loaded {
+            if let Some(id) = reply.child_value(0).get::<i32>() {
+                let object = format!("/Scripting/Script{id}");
+                let _ = call(&object, "org.kde.kwin.Script", "run", None);
+                let _ = call(&object, "org.kde.kwin.Script", "stop", None);
+            }
+        }
+        let _ = call(
+            "/Scripting",
+            "org.kde.kwin.Scripting",
+            "unloadScript",
+            Some(&(plugin,).to_variant()),
+        );
+    });
+}
+
 fn present_existing_window(app: &adw::Application, startup_id: Option<&str>) {
+    let token = startup_id.filter(|id| !id.is_empty());
+    eprintln!(
+        "ptyxis-rust: re-activation received (activation token: {})",
+        if token.is_some() { "yes" } else { "no" }
+    );
     let state = WINDOWS.with(|windows| windows.borrow().last().cloned());
     if let Some(state) = state {
-        if let Some(startup_id) = startup_id.filter(|id| !id.is_empty()) {
+        if let Some(startup_id) = token {
             state.window.set_startup_id(startup_id);
         }
         state.window.present();
+        if token.is_none() {
+            kwin_activate_window();
+        }
         if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
             glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
                 pane.terminal.grab_focus();
@@ -2565,10 +2641,13 @@ fn present_existing_window(app: &adw::Application, startup_id: Option<&str>) {
         .active_window()
         .or_else(|| app.windows().into_iter().next())
     {
-        if let Some(startup_id) = startup_id.filter(|id| !id.is_empty()) {
+        if let Some(startup_id) = token {
             window.set_startup_id(startup_id);
         }
         window.present();
+        if token.is_none() {
+            kwin_activate_window();
+        }
     }
 }
 
@@ -2885,12 +2964,20 @@ fn main() -> glib::ExitCode {
     if !standalone {
         let activate = activate.clone();
         app.connect_command_line(move |app, command_line| {
-            let startup_id = command_line.platform_data().and_then(|data| {
-                glib::VariantDict::new(Some(&data))
-                    .lookup::<String>("startup-notification-id")
-                    .ok()
-                    .flatten()
-            });
+            let startup_id = command_line
+                .platform_data()
+                .and_then(|data| {
+                    glib::VariantDict::new(Some(&data))
+                        .lookup::<String>("startup-notification-id")
+                        .ok()
+                        .flatten()
+                })
+                .filter(|id| !id.is_empty())
+                // KDE shortcut launches may pass the token only via the
+                // environment of the second launch, not platform data.
+                .or_else(|| command_line.getenv("XDG_ACTIVATION_TOKEN").map(|s| s.to_string()))
+                .or_else(|| command_line.getenv("DESKTOP_STARTUP_ID").map(|s| s.to_string()))
+                .filter(|id| !id.is_empty());
             activate(app, startup_id.as_deref());
             glib::ExitCode::SUCCESS
         });
