@@ -1,3 +1,15 @@
+ptyxis-rust (0.2.9) unstable; urgency=medium
+
+  * Closing the last window now exits the process instead of lingering
+    in the background: Preferences is closed, pane process groups get
+    SIGHUP, and the application quits explicitly.
+  * Idle memory budget: default to the Cairo GSK renderer (GL/Vulkan
+    pulled Mesa/LLVM and GPU texture heaps, ~300 MiB on the target
+    laptop; GSK_RENDERER=gl re-enables it for backdrop blur) and cap
+    glibc malloc arenas with eager trim thresholds.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Thu, 31 Dec 2026 23:30:00 +0800
+
 ptyxis-rust (0.2.8) unstable; urgency=medium
 
   * Superuser/remote scarf: foreground-process tracking now denotes

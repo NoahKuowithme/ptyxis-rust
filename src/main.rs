@@ -1855,6 +1855,37 @@ fn build_window(
     let weak = Rc::downgrade(&state);
     state.window.connect_destroy(move |_| {
         if let Some(state) = weak.upgrade() {
+            // Closing the last window must exit the process, not linger
+            // in the background holding ~300 MiB: close Preferences,
+            // SIGHUP every pane's process group, and quit explicitly
+            // instead of relying on GtkApplication's last-window rule
+            // (a transient Preferences/About window defeats it).
+            let is_last = WINDOWS.with(|windows| {
+                windows
+                    .borrow()
+                    .iter()
+                    .all(|candidate| std::ptr::eq(candidate.as_ref(), state.as_ref()))
+            });
+            if is_last {
+                if let Some(preferences) = state.preferences.borrow_mut().take() {
+                    preferences.close();
+                }
+                let tabs: Vec<Rc<TabState>> = state.tabs.borrow().clone();
+                for tab in tabs {
+                    let panes: Vec<Rc<Pane>> = tab.panes.borrow().values().cloned().collect();
+                    for pane in panes {
+                        if let Some(pid) = pane.child_pid.get() {
+                            unsafe {
+                                // Negative pid: whole foreground process
+                                // group of the shell, like a terminal
+                                // hangup. Ignore ESRCH races.
+                                libc::kill(-pid, libc::SIGHUP);
+                                libc::kill(pid, libc::SIGHUP);
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(display) = gtk::gdk::Display::default() {
                 gtk::style_context_remove_provider_for_display(&display, &state.dressing_provider);
             }
@@ -1874,6 +1905,9 @@ fn build_window(
                 removed
             });
             drop(removed);
+            if WINDOWS.with(|windows| windows.borrow().is_empty()) {
+                state.app.quit();
+            }
         }
     });
     state
@@ -2509,6 +2543,23 @@ fn apply_benchmark_shape(state: &Rc<WindowState>) {
 }
 
 fn main() -> glib::ExitCode {
+    // Memory budget (PSS <= 100 MiB idle): the GL/Vulkan GSK renderer
+    // pulls Mesa/LLVM and large GPU texture heaps into the process
+    // (measured 237 MiB PSS in VM, ~300 MiB on the target laptop).
+    // Cairo is the traditional VTE path and measured ~100 MiB in the
+    // same VM including software-Mesa overhead that a real GPU session
+    // does not pay. Transparency still works; backdrop blur needs GL,
+    // so GSK_RENDERER=gl remains an explicit opt-in override.
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
+    // One malloc arena + eager trim/mmap thresholds: GTK worker threads
+    // otherwise keep per-thread arenas of freed heap resident.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, 1);
+        libc::mallopt(libc::M_TRIM_THRESHOLD, 64 * 1024);
+        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
+    }
     let started = Instant::now();
     let options = match parse_options() {
         ParseResult::Run(options) => options,

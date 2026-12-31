@@ -60,6 +60,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.9" date="2026-12-31">
+      <description>
+        <p>Closing the last window exits instead of lingering in the background, and idle memory drops via the Cairo renderer default (GSK_RENDERER=gl overrides) plus malloc arena tuning.</p>
+      </description>
+    </release>
     <release version="0.2.8" date="2026-12-31">
       <description>
         <p>Headerbar and tab bar now turn the palette superuser color while sudo (or a root child) runs in the focused pane, and the remote color during SSH, matching upstream foreground-process tracking.</p>
