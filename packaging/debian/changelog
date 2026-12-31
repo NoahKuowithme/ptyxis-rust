@@ -1,3 +1,17 @@
+ptyxis-rust (0.2.10) unstable; urgency=medium
+
+  * Single instance: a second launch (e.g. Meta+Return bound to the
+    launch command) presents and focuses the existing window instead
+    of opening a new one. The app now handles the command line so the
+    primary instance receives the second launch's xdg-activation
+    token (startup-notification-id) and hands it to the window before
+    present(), letting KWin switch virtual desktop and grant focus.
+    The existing window is looked up in the window registry, not via
+    active_window() which is None on another desktop. --standalone
+    still starts a separate instance.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Thu, 31 Dec 2026 23:40:00 +0800
+
 ptyxis-rust (0.2.9) unstable; urgency=medium
 
   * Closing the last window now exits the process instead of lingering

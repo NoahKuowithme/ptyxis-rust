@@ -1310,18 +1310,15 @@ impl WindowState {
             || {},
             -1,
             None::<&gio::Cancellable>,
-            move |result| {
-                match result {
-                    Ok(pid) => {
-                        if let Some(pane) = weak_pane.upgrade() {
-                            pane.child_pid.set(Some(pid.0));
-                        }
+            move |result| match result {
+                Ok(pid) => {
+                    if let Some(pane) = weak_pane.upgrade() {
+                        pane.child_pid.set(Some(pid.0));
                     }
-                    Err(error) => {
-                        if let Some(terminal) = weak_terminal.upgrade() {
-                            terminal
-                                .feed(format!("\r\nFailed to start shell: {error}\r\n").as_bytes());
-                        }
+                }
+                Err(error) => {
+                    if let Some(terminal) = weak_terminal.upgrade() {
+                        terminal.feed(format!("\r\nFailed to start shell: {error}\r\n").as_bytes());
                     }
                 }
             },
@@ -2542,6 +2539,39 @@ fn apply_benchmark_shape(state: &Rc<WindowState>) {
     }
 }
 
+/// Single-instance re-activation (e.g. Meta+Return bound to the launch
+/// command while the app is already running): present the existing main
+/// window instead of opening a new one. `active_window()` is None when
+/// the window is on another virtual desktop or otherwise unfocused, so
+/// look the window up in the registry. The startup-notification id is
+/// the xdg-activation token forwarded from the second launch; handing
+/// it to the window before present() is what lets KWin switch desktop
+/// and grant focus instead of only marking the window urgent.
+fn present_existing_window(app: &adw::Application, startup_id: Option<&str>) {
+    let state = WINDOWS.with(|windows| windows.borrow().last().cloned());
+    if let Some(state) = state {
+        if let Some(startup_id) = startup_id.filter(|id| !id.is_empty()) {
+            state.window.set_startup_id(startup_id);
+        }
+        state.window.present();
+        if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
+            glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
+                pane.terminal.grab_focus();
+            });
+        }
+        return;
+    }
+    if let Some(window) = app
+        .active_window()
+        .or_else(|| app.windows().into_iter().next())
+    {
+        if let Some(startup_id) = startup_id.filter(|id| !id.is_empty()) {
+            window.set_startup_id(startup_id);
+        }
+        window.present();
+    }
+}
+
 fn main() -> glib::ExitCode {
     // Memory budget (PSS <= 100 MiB idle): the GL/Vulkan GSK renderer
     // pulls Mesa/LLVM and large GPU texture heaps into the process
@@ -2730,12 +2760,20 @@ fn main() -> glib::ExitCode {
     let mut builder = adw::Application::builder().application_id(APP_ID);
     if options.standalone {
         builder = builder.flags(gio::ApplicationFlags::NON_UNIQUE);
+    } else {
+        // Unique by default: a second launch forwards to the primary
+        // instance instead of opening another window. Handling the
+        // command line (instead of only activate) gives the primary
+        // the second launch's platform data, which carries the
+        // xdg-activation token as startup-notification-id.
+        builder = builder.flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE);
     }
     let app = builder.build();
     install_accelerators(&app, &shared);
 
+    let standalone = options.standalone;
     let first_activation = Rc::new(Cell::new(true));
-    app.connect_activate(move |app| {
+    let activate: Rc<dyn Fn(&adw::Application, Option<&str>)> = Rc::new(move |app, startup_id| {
         if let Some(display) = gtk::gdk::Display::default() {
             let provider = gtk::CssProvider::new();
             provider.load_from_string(
@@ -2748,9 +2786,7 @@ fn main() -> glib::ExitCode {
             );
         }
         if !first_activation.replace(false) {
-            if let Some(window) = app.active_window() {
-                window.present();
-            }
+            present_existing_window(app, startup_id);
             return;
         }
 
@@ -2832,6 +2868,9 @@ fn main() -> glib::ExitCode {
                 glib::ControlFlow::Break
             });
         }
+        if let Some(startup_id) = startup_id.filter(|id| !id.is_empty()) {
+            state.window.set_startup_id(startup_id);
+        }
         state.window.present();
         if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
             glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
@@ -2839,6 +2878,23 @@ fn main() -> glib::ExitCode {
             });
         }
     });
+    {
+        let activate = activate.clone();
+        app.connect_activate(move |app| activate(app, None));
+    }
+    if !standalone {
+        let activate = activate.clone();
+        app.connect_command_line(move |app, command_line| {
+            let startup_id = command_line.platform_data().and_then(|data| {
+                glib::VariantDict::new(Some(&data))
+                    .lookup::<String>("startup-notification-id")
+                    .ok()
+                    .flatten()
+            });
+            activate(app, startup_id.as_deref());
+            glib::ExitCode::SUCCESS
+        });
+    }
 
     // Options were parsed above; do not let GTK reinterpret a user command.
     app.run_with_args(&["ptyxis-rust"])

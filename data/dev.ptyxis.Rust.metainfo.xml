@@ -60,6 +60,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.10" date="2026-12-31">
+      <description>
+        <p>Single instance: launching again (for example a Meta+Return shortcut bound to the launch command) now presents and focuses the existing window instead of opening a new one, forwarding the xdg-activation token so KDE Wayland can switch virtual desktop and grant focus. --standalone still starts a separate instance.</p>
+      </description>
+    </release>
     <release version="0.2.9" date="2026-12-31">
       <description>
         <p>Closing the last window exits instead of lingering in the background, and idle memory drops via the Cairo renderer default (GSK_RENDERER=gl overrides) plus malloc arena tuning.</p>
