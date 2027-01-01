@@ -39,17 +39,15 @@ pub fn parse_stat(text: &str) -> Option<ProcStat> {
     let pid: i32 = text[..open].trim().parse().ok()?;
     let comm = text[open + 1..close].to_string();
     // After comm: state ppid pgrp session tty_nr tpgid ...
-    let fields: Vec<&str> = text[close + 1..].split_whitespace().collect();
-    if fields.len() < 6 {
-        return None;
-    }
-    Some(ProcStat {
-        pid,
-        comm,
-        ppid: fields[1].parse().ok()?,
-        pgrp: fields[2].parse().ok()?,
-        tpgid: fields[5].parse().ok()?,
-    })
+    // Iterator only: this runs on the poll path, avoid a Vec per process.
+    let mut fields = text[close + 1..].split_whitespace();
+    let _state = fields.next()?;
+    let ppid = fields.next()?.parse().ok()?;
+    let pgrp = fields.next()?.parse().ok()?;
+    let _session = fields.next()?;
+    let _tty_nr = fields.next()?;
+    let tpgid = fields.next()?.parse().ok()?;
+    Some(ProcStat { pid, comm, ppid, pgrp, tpgid })
 }
 
 /// Effective uid from /proc/<pid>/status ("Uid:\treal\teffective\t...").
@@ -112,27 +110,49 @@ pub fn scarf_for_shell(shell_pid: i32) -> Scarf {
             .and_then(|text| parse_status_euid(&text));
         return classify(&[(shell.comm.clone(), euid)]);
     }
-    let Ok(entries) = std::fs::read_dir("/proc") else {
-        return Scarf::Normal;
-    };
-    let mut foreground = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(pid) = name.to_str().and_then(|name| name.parse::<i32>().ok()) else {
-            continue;
-        };
-        let Some(stat) = read_stat(pid) else {
-            continue;
-        };
-        if stat.pgrp != tpgid {
+    // Walk only the shell's descendant tree instead of scanning all of
+    // /proc every poll: foreground-group members are descendants of the
+    // shell (sudo/apt/ssh chains included). The tpgid leader is seeded
+    // too in case it was reparented. Bounded BFS with early exit on
+    // superuser, so a busy system costs a handful of reads, not
+    // hundreds. Children come from /proc/<pid>/task/<pid>/children.
+    let mut remote = false;
+    let mut queue: Vec<i32> = vec![tpgid, shell_pid];
+    let mut seen: Vec<i32> = Vec::new();
+    while let Some(pid) = queue.pop() {
+        if seen.len() >= 64 || seen.contains(&pid) {
             continue;
         }
-        let euid = std::fs::read_to_string(format!("/proc/{pid}/status"))
-            .ok()
-            .and_then(|text| parse_status_euid(&text));
-        foreground.push((stat.comm, euid));
+        seen.push(pid);
+        if pid != shell_pid {
+            if let Some(stat) = read_stat(pid) {
+                if stat.pgrp == tpgid {
+                    let euid = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                        .ok()
+                        .and_then(|text| parse_status_euid(&text));
+                    match classify(&[(stat.comm, euid)]) {
+                        Scarf::Superuser => return Scarf::Superuser,
+                        Scarf::Remote => remote = true,
+                        Scarf::Normal => {}
+                    }
+                }
+            }
+        }
+        if let Ok(children) =
+            std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+        {
+            queue.extend(
+                children
+                    .split_whitespace()
+                    .filter_map(|child| child.parse::<i32>().ok()),
+            );
+        }
     }
-    classify(&foreground)
+    if remote {
+        Scarf::Remote
+    } else {
+        Scarf::Normal
+    }
 }
 
 #[cfg(test)]
@@ -141,10 +161,8 @@ mod tests {
 
     #[test]
     fn parses_stat_with_spaces_and_parens_in_comm() {
-        let stat = parse_stat(
-            "1234 (my (weird) proc) S 1000 1234 1234 34816 5678 4194304 100 0",
-        )
-        .unwrap();
+        let stat =
+            parse_stat("1234 (my (weird) proc) S 1000 1234 1234 34816 5678 4194304 100 0").unwrap();
         assert_eq!(stat.pid, 1234);
         assert_eq!(stat.comm, "my (weird) proc");
         assert_eq!(stat.ppid, 1000);
@@ -160,7 +178,10 @@ mod tests {
             parse_status_euid("Name:\tsudo\nUid:\t1000\t0\t0\t0\nGid:\t1000\t0\t0\t0\n"),
             Some(0)
         );
-        assert_eq!(parse_status_euid("Uid:\t1000\t1000\t1000\t1000\n"), Some(1000));
+        assert_eq!(
+            parse_status_euid("Uid:\t1000\t1000\t1000\t1000\n"),
+            Some(1000)
+        );
         assert_eq!(parse_status_euid("Name:\tx\n"), None);
     }
 
@@ -174,10 +195,7 @@ mod tests {
     #[test]
     fn classifies_sudo_and_its_root_children() {
         // sudo prompting for a password: sudo itself runs as root.
-        assert_eq!(
-            classify(&group(&[("sudo", Some(0))])),
-            Scarf::Superuser
-        );
+        assert_eq!(classify(&group(&[("sudo", Some(0))])), Scarf::Superuser);
         // topgrade -> sudo -> apt: apt is root in the same fg group.
         assert_eq!(
             classify(&group(&[

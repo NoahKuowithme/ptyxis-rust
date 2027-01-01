@@ -1,3 +1,14 @@
+ptyxis-rust (0.2.12) unstable; urgency=medium
+
+  * Idle CPU optimization: superuser/remote scarf polling no longer
+    scans all of /proc every 500ms when a command is running. It walks
+    only the focused pane shell's descendant tree (bounded, early exit
+    on superuser), skips polling unfocused Normal windows (refreshing
+    immediately on focus), and parses /proc stat without allocating a
+    field vector per process.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Fri, 01 Jan 2027 01:00:00 +0800
+
 ptyxis-rust (0.2.11) unstable; urgency=medium
 
   * Fix Meta+Return re-activation on KDE: a custom shortcut bound to

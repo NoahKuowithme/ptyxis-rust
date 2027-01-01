@@ -993,8 +993,9 @@ impl WindowState {
 
     /// Poll the focused pane's foreground process group and toggle the
     /// superuser/remote scarf classes on the window. Upstream tracks
-    /// this in its agent; here a 500ms /proc poll of one pane is cheap
-    /// and only touches CSS classes when the state actually changes.
+    /// this in its agent; here a 500ms poll walks only the focused
+    /// pane's descendant tree (never all of /proc), skips inactive
+    /// windows while Normal, and only touches CSS on state change.
     fn update_scarf(&self) {
         let scarf = self
             .selected_tab()
@@ -1845,8 +1846,24 @@ fn build_window(
             let Some(state) = weak.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            state.update_scarf();
+            // Idle CPU: an unfocused window with a Normal scarf does
+            // not need polling; the is-active handler below refreshes
+            // immediately on focus. A red/remote scarf keeps polling
+            // so it clears when the command ends in the background.
+            if state.window.is_active() || state.scarf.get() != Scarf::Normal {
+                state.update_scarf();
+            }
             glib::ControlFlow::Continue
+        });
+    }
+    {
+        let weak = Rc::downgrade(&state);
+        state.window.connect_is_active_notify(move |window| {
+            if window.is_active() {
+                if let Some(state) = weak.upgrade() {
+                    state.update_scarf();
+                }
+            }
         });
     }
     let weak = Rc::downgrade(&state);

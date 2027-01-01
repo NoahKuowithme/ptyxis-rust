@@ -869,8 +869,14 @@ Color12=#8080ff\nColor13=#ff80ff\nColor14=#80ffff\nColor15=#ffffff\n";
             "{css}"
         );
         assert!(css.contains("padding: 7px 6px 3px 6px"), "{css}");
-        assert!(css.contains("window.window-dressing-1.superuser headerbar"), "{css}");
-        assert!(css.contains("window.window-dressing-1.remote tabbar"), "{css}");
+        assert!(
+            css.contains("window.window-dressing-1.superuser headerbar"),
+            "{css}"
+        );
+        assert!(
+            css.contains("window.window-dressing-1.remote tabbar"),
+            "{css}"
+        );
         assert!(dressing(0.85, true).transparent());
     }
 
