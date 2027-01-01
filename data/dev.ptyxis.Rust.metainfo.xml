@@ -60,6 +60,11 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.14" date="2027-01-01">
+      <description>
+        <p>Idle/CPU optimization with no behavior change: allocation-free scarf polling with an idle-shell cache and low-priority timer, dressing CSS reload only on change, window/tab title updates only on change, Preferences applies coalesced on idle, and unchanged accelerator bindings skipped.</p>
+      </description>
+    </release>
     <release version="0.2.13" date="2027-01-01">
       <description>
         <p>Wake-up hardening for a Meta+Return global shortcut: --present flag, org.gtk.Actions present D-Bus action, X-KDE-Shortcuts in the desktop entry, zombie-primary window rebuild, launch.log diagnostics with panic hook, stronger KWin activation fallback, KGlobalAccel self-registration of a Meta+Return present action, and an AdwTabBox negative min-width clamp.</p>

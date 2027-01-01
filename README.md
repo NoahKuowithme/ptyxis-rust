@@ -165,7 +165,7 @@ A Debian package can be built from this tree:
 
 ```bash
 scripts/build-deb.sh
-sudo apt install ./dist/ptyxis-rust_0.2.13_amd64.deb
+sudo apt install ./dist/ptyxis-rust_0.2.14_amd64.deb
 ```
 
 Remove it with:

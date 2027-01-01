@@ -1,3 +1,24 @@
+ptyxis-rust (0.2.14) unstable; urgency=medium
+
+  * Idle/CPU optimization, no behavior change: the superuser/remote
+    scarf poll now reads /proc into stack buffers with a borrowing
+    parser (no String or formatted-path allocation per poll) and
+    caches the idle-shell result keyed by pid+starttime+comm, so the
+    common idle poll is one stat read instead of stat+status. The
+    poll timer also runs at low priority so it never competes with
+    input or frame work. Superuser command names classify without a
+    status read in the foreground walk too.
+  * Dressing CSS is only reloaded when the generated CSS actually
+    changes; focus/tab switches with the same focused profile no
+    longer make GTK re-parse CSS and invalidate window styles.
+  * Window/tab titles are only pushed to GTK when title or cwd
+    actually changed (prompt title signals fire constantly).
+  * Preferences edits coalesce into one apply on idle instead of
+    re-applying font/colors to every pane per spin/slider step, and
+    accelerator installation skips bindings that did not change.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Fri, 01 Jan 2027 20:00:00 +0800
+
 ptyxis-rust (0.2.13) unstable; urgency=medium
 
   * Wake-up hardening for a global shortcut (Meta+Return): new

@@ -100,3 +100,36 @@ a memory improvement. Palette discovery remains lazy (selector open only),
 Preferences is created on demand and released on close, and no idle polling
 was added. Repeat on the target laptop against upstream before drawing
 conclusions.
+
+## 0.2.14 idle optimization (2027-01-01)
+
+Changes, all behavior-preserving:
+
+- Scarf poll: /proc reads go into stack buffers with a borrowing
+  parser (no String/formatted-path allocation per poll), the
+  idle-shell result is cached keyed by pid+starttime+comm so the
+  common idle poll is one stat read instead of stat+status, and the
+  500ms timer runs at low priority.
+- Dressing CSS reloads only when the generated CSS changes;
+  focus/tab switches with the same focused profile no longer make
+  GTK re-parse CSS and invalidate window styles.
+- Window/tab titles are pushed to GTK only when title or cwd
+  changed.
+- Preferences edits coalesce into one apply on idle; accelerator
+  installation skips unchanged bindings.
+
+VM smoke (Xvfb 1280x800, isolated XDG, 1 pane, window focused via
+xdotool, 10s idle window after 3s settle; same method both builds):
+
+| Build | Idle CPU | Idle PSS |
+|---|---:|---:|
+| 0.2.13 | 20 ms / 10 s | 102,539 KiB |
+| 0.2.14 | 10-30 ms / 10 s (2 runs) | 101,951-102,018 KiB |
+
+Idle CPU is at clock-tick resolution noise in this VM, so this does
+not establish a measured idle-CPU improvement; it establishes no
+regression. The wins are per-poll syscall/allocation counts and
+avoided CSS/title invalidation on interaction paths, which need a
+real desktop session to quantify. Functional check: cargo test
+58/58, qa-matrix 38 PASS / 0 FAIL / 2 UNVERIFIED (KDE compositor
+transparency/blur, cross-app clipboard).

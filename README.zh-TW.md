@@ -144,7 +144,7 @@ GSettings 的 `dev.ptyxis.Rust` schema 儲存；使用者 palette 位於 XDG 資
 
 ```bash
 scripts/build-deb.sh
-sudo apt install ./dist/ptyxis-rust_0.2.13_amd64.deb
+sudo apt install ./dist/ptyxis-rust_0.2.14_amd64.deb
 ```
 
 移除：

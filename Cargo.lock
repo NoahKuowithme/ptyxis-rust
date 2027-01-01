@@ -509,7 +509,7 @@ dependencies = [
 
 [[package]]
 name = "ptyxis-rust"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "gtk4",
  "libadwaita",

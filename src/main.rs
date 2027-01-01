@@ -10,7 +10,7 @@ use ptyxis_rust::dressing::{Dressing, DressingColors};
 use ptyxis_rust::installed::discover_installed_palettes;
 use ptyxis_rust::layout::{ClosePaneResult, Layout, LayoutNode, PaneId, SplitId, SplitOrientation};
 use ptyxis_rust::palette::{import_palette, PaletteCatalog};
-use ptyxis_rust::process::{scarf_for_shell, Scarf};
+use ptyxis_rust::process::{scarf_for_shell_cached, Scarf, ScarfCache};
 use ptyxis_rust::profile::{
     CursorBlinkMode, CursorShape, EraseBinding, ExitAction, PreserveDirectory, Profile,
 };
@@ -359,6 +359,10 @@ struct TabState {
     panes: RefCell<HashMap<PaneId, Rc<Pane>>>,
     split_widgets: RefCell<HashMap<SplitId, gtk::Paned>>,
     window: Weak<WindowState>,
+    /// Last (title, cwd tooltip) pushed to the TabPage. Title/cwd
+    /// signals fire on every prompt; re-setting identical strings
+    /// still invalidates the tab bar layout each time.
+    last_tab_title: RefCell<Option<(String, String)>>,
 }
 
 impl TabState {
@@ -373,9 +377,18 @@ impl TabState {
         };
         let page = self.page.borrow().clone();
         if let Some(page) = page {
-            page.set_title(&pane.display_title());
+            let title = pane.display_title();
             let cwd = pane.cwd.borrow().to_string_lossy().into_owned();
-            page.set_tooltip(&cwd);
+            let unchanged = self
+                .last_tab_title
+                .borrow()
+                .as_ref()
+                .is_some_and(|(last_title, last_cwd)| *last_title == title && *last_cwd == cwd);
+            if !unchanged {
+                page.set_title(&title);
+                page.set_tooltip(&cwd);
+                *self.last_tab_title.borrow_mut() = Some((title, cwd));
+            }
         }
         if let Some(window) = self.window.upgrade() {
             window.update_window_title();
@@ -671,7 +684,16 @@ struct WindowState {
     dressing_provider: gtk::CssProvider,
     dressing_class: String,
     dressing_queued: Cell<bool>,
+    /// Last CSS handed to the dressing provider. Focus/tab switches
+    /// queue a dressing update even when the focused profile (and
+    /// therefore the CSS) is unchanged; reloading identical CSS makes
+    /// GTK re-parse it and invalidate styles for the whole window.
+    last_dressing_css: RefCell<Option<String>>,
+    /// Last (title, cwd subtitle) pushed to the header/window.
+    last_window_title: RefCell<Option<(String, String)>>,
     scarf: Cell<Scarf>,
+    scarf_cache: RefCell<ScarfCache>,
+    settings_apply_queued: Cell<bool>,
     primary_button: gtk::MenuButton,
     profiles_button: gtk::Button,
     find_revealer: gtk::Revealer,
@@ -703,18 +725,25 @@ impl WindowState {
     }
 
     fn update_window_title(&self) {
-        if let Some(tab) = self.selected_tab() {
-            if let Some(pane) = tab.focused_pane() {
-                self.window_title.set_title(&pane.display_title());
-                let cwd = pane.cwd.borrow().to_string_lossy().into_owned();
-                self.window_title.set_subtitle(&cwd);
-                self.window.set_title(Some(&pane.display_title()));
-                return;
-            }
+        let (title, cwd) = match self.selected_tab().and_then(|tab| tab.focused_pane()) {
+            Some(pane) => (
+                pane.display_title(),
+                pane.cwd.borrow().to_string_lossy().into_owned(),
+            ),
+            None => (APP_NAME.to_string(), String::new()),
+        };
+        let unchanged = self
+            .last_window_title
+            .borrow()
+            .as_ref()
+            .is_some_and(|(last_title, last_cwd)| *last_title == title && *last_cwd == cwd);
+        if unchanged {
+            return;
         }
-        self.window_title.set_title(APP_NAME);
-        self.window_title.set_subtitle("");
-        self.window.set_title(Some(APP_NAME));
+        self.window_title.set_title(&title);
+        self.window_title.set_subtitle(&cwd);
+        self.window.set_title(Some(&title));
+        *self.last_window_title.borrow_mut() = Some((title, cwd));
     }
 
     fn profile(&self, uuid: &str) -> Profile {
@@ -967,6 +996,23 @@ impl WindowState {
         }
     }
 
+    /// Coalesce bursts of Preferences edits (spin rows and sliders
+    /// fire per step while dragging) into one apply on idle instead
+    /// of re-applying font/colors to every pane per step. Live
+    /// preview still lands within the same frame.
+    fn queue_apply_settings(self: &Rc<Self>) {
+        if self.settings_apply_queued.replace(true) {
+            return;
+        }
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            if let Some(state) = weak.upgrade() {
+                state.settings_apply_queued.set(false);
+                state.apply_settings_to_all();
+            }
+        });
+    }
+
     fn apply_settings_to_all(&self) {
         let style = self
             .shared
@@ -1042,7 +1088,18 @@ impl WindowState {
         } else {
             self.window.remove_css_class("blur-background");
         }
-        self.dressing_provider.load_from_string(&css);
+        // Comparing the generated CSS (not just the profile id) keeps
+        // this safe when a palette file or the system style changes
+        // under the same profile: any real change produces new CSS.
+        let unchanged = self
+            .last_dressing_css
+            .borrow()
+            .as_deref()
+            .is_some_and(|last| last == css);
+        if !unchanged {
+            self.dressing_provider.load_from_string(&css);
+            *self.last_dressing_css.borrow_mut() = Some(css);
+        }
     }
 
     /// Coalesce dressing updates on idle: profile/palette/opacity edits
@@ -1079,12 +1136,14 @@ impl WindowState {
     /// pane's descendant tree (never all of /proc), skips inactive
     /// windows while Normal, and only touches CSS on state change.
     fn update_scarf(&self) {
-        let scarf = self
+        let scarf = match self
             .selected_tab()
             .and_then(|tab| tab.focused_pane())
             .and_then(|pane| pane.child_pid.get())
-            .map(scarf_for_shell)
-            .unwrap_or(Scarf::Normal);
+        {
+            Some(pid) => scarf_for_shell_cached(pid, &mut self.scarf_cache.borrow_mut()),
+            None => Scarf::Normal,
+        };
         if self.scarf.replace(scarf) == scarf {
             return;
         }
@@ -1471,6 +1530,7 @@ impl WindowState {
             panes: RefCell::new(HashMap::new()),
             split_widgets: RefCell::new(HashMap::new()),
             window: Rc::downgrade(self),
+            last_tab_title: RefCell::new(None),
         });
         self.tabs.borrow_mut().push(tab.clone());
 
@@ -1836,7 +1896,11 @@ fn build_window(
         dressing_provider,
         dressing_class,
         dressing_queued: Cell::new(false),
+        last_dressing_css: RefCell::new(None),
+        last_window_title: RefCell::new(None),
         scarf: Cell::new(Scarf::Normal),
+        scarf_cache: RefCell::new(ScarfCache::default()),
+        settings_apply_queued: Cell::new(false),
         primary_button: primary_button.clone(),
         profiles_button: profiles_button.clone(),
         find_revealer: find_revealer.clone(),
@@ -1926,19 +1990,24 @@ fn build_window(
         // Superuser/remote scarf polling; stops when the window state
         // is gone (destroy handler drops it from WINDOWS).
         let weak = Rc::downgrade(&state);
-        glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
-            let Some(state) = weak.upgrade() else {
-                return glib::ControlFlow::Break;
-            };
-            // Idle CPU: an unfocused window with a Normal scarf does
-            // not need polling; the is-active handler below refreshes
-            // immediately on focus. A red/remote scarf keeps polling
-            // so it clears when the command ends in the background.
-            if state.window.is_active() || state.scarf.get() != Scarf::Normal {
-                state.update_scarf();
-            }
-            glib::ControlFlow::Continue
-        });
+        glib::timeout_add_local_full(
+            std::time::Duration::from_millis(500),
+            glib::Priority::LOW,
+            move || {
+                let Some(state) = weak.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                // Idle CPU: an unfocused window with a Normal scarf
+                // does not need polling; the is-active handler below
+                // refreshes immediately on focus. A red/remote scarf
+                // keeps polling so it clears when the command ends in
+                // the background.
+                if state.window.is_active() || state.scarf.get() != Scarf::Normal {
+                    state.update_scarf();
+                }
+                glib::ControlFlow::Continue
+            },
+        );
     }
     {
         let weak = Rc::downgrade(&state);
@@ -2132,7 +2201,7 @@ fn present_preferences(state: &Rc<WindowState>, page: Option<&str>) {
             return;
         }
         if let Some(state) = weak.upgrade() {
-            state.apply_settings_to_all();
+            state.queue_apply_settings();
             state.save_session();
         }
     });
@@ -2581,10 +2650,15 @@ fn install_accelerators(app: &adw::Application, shared: &SharedState) {
     ];
     let settings = shared.settings.borrow();
     for (key, action) in BINDINGS {
+        // This runs on every Preferences edit, not just shortcut
+        // edits; only touch the GTK accel map when a binding changed.
         let accelerator = settings.shortcut(key);
+        let current = app.accels_for_action(action);
         if accelerator.trim().is_empty() {
-            app.set_accels_for_action(action, &[]);
-        } else {
+            if !current.is_empty() {
+                app.set_accels_for_action(action, &[]);
+            }
+        } else if current.len() != 1 || current[0].as_str() != accelerator {
             app.set_accels_for_action(action, &[accelerator]);
         }
     }
