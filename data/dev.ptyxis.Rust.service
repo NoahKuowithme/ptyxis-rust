@@ -1,0 +1,3 @@
+[D-BUS Service]
+Name=dev.ptyxis.Rust
+Exec=/usr/bin/ptyxis-rust --gapplication-service

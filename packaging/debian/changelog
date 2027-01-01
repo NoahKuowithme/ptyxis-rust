@@ -1,3 +1,43 @@
+ptyxis-rust (0.2.13) unstable; urgency=medium
+
+  * Wake-up hardening for a global shortcut (Meta+Return): new
+    --present flag (start if needed, otherwise present the running
+    window), an org.gtk.Actions "present" D-Bus action as a fallback
+    binding, and X-KDE-Shortcuts=Meta+Return in the desktop entry so
+    KDE System Settings > Shortcuts can bind/conflict-check it.
+    Desktop Exec/TryExec now use the absolute /usr/bin path, and the
+    entry is DBusActivatable with an installed
+    /usr/share/dbus-1/services/dev.ptyxis.Rust.service
+    (--gapplication-service), so KDE's _launch shortcut action is
+    registered and activation builds/presents the window.
+  * Zombie primary fix: re-activation is decided by whether a live
+    window exists in the registry, not by activation count; if the
+    window was destroyed but the process lingered, a fresh window is
+    rebuilt instead of presenting an empty registry.
+  * Launch diagnostics: every launch appends timestamped stage lines
+    (args, renderer, session type, activation token, registry window
+    count, KWin fallback result, panics via a panic hook) to
+    ~/.local/state/dev.ptyxis.Rust/launch.log, mirrored to stderr,
+    bounded by rotation. This distinguishes "shortcut never fired"
+    from "started and exited".
+  * KWin fallback: script matches resourceClass/resourceName first
+    and caption last, switches virtual desktop (Plasma 6 desktops
+    API, guarded), raises and activates, is kept loaded ~500ms
+    before unload, and also runs when the window is still not
+    active 300ms after present() even if a token was present.
+  * Clamp AdwTabBox negative min-width (-6) report with CSS
+    min-width: 0 on tabbar tabbox/tabboxchild/tab.
+  * Self-register a KGlobalAccel component/action ("present",
+    default Meta+Return) with the live KDE daemon on startup, so
+    the shortcut presents the running window even when the
+    _launch service binding in kglobalshortcutsrc is stale and
+    KWin never loaded it. Never steals a key another action owns,
+    respects an existing binding or a deliberate unbind, and can
+    be disabled with PTYXIS_RUST_NO_GLOBAL_SHORTCUT=1. The
+    _launch binding is still what cold-starts the app.
+
+ -- Ptyxis Rust contributors <ptyxis-rust@localhost>  Fri, 01 Jan 2027 19:00:00 +0800
+
 ptyxis-rust (0.2.12) unstable; urgency=medium
 
   * Idle CPU optimization: superuser/remote scarf polling no longer

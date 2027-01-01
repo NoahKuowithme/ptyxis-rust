@@ -6,8 +6,8 @@ GenericName=Terminal
 GenericName[zh_TW]=終端機
 Comment=Unofficial Rust rewrite of the Ptyxis terminal, with split panes
 Comment[zh_TW]=Ptyxis 終端機的非官方 Rust 改寫版，支援分割窗格
-TryExec=ptyxis-rust
-Exec=ptyxis-rust
+TryExec=/usr/bin/ptyxis-rust
+Exec=/usr/bin/ptyxis-rust --present
 Icon=dev.ptyxis.Rust
 Terminal=false
 Categories=System;TerminalEmulator;
@@ -15,14 +15,16 @@ Keywords=terminal;shell;console;split;pane;ptyxis;rust;
 Keywords[zh_TW]=終端機;命令列;分割;窗格;terminal;split;
 StartupNotify=true
 StartupWMClass=dev.ptyxis.Rust
+X-KDE-Shortcuts=Meta+Return
+DBusActivatable=true
 Actions=new-window;preferences;
 
 [Desktop Action new-window]
 Name=New Window
 Name[zh_TW]=新視窗
-Exec=ptyxis-rust --standalone
+Exec=/usr/bin/ptyxis-rust --standalone
 
 [Desktop Action preferences]
 Name=Preferences
 Name[zh_TW]=偏好設定
-Exec=ptyxis-rust --standalone --preferences
+Exec=/usr/bin/ptyxis-rust --standalone --preferences

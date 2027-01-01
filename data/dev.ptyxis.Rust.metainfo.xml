@@ -60,6 +60,21 @@
   </provides>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="0.2.13" date="2027-01-01">
+      <description>
+        <p>Wake-up hardening for a Meta+Return global shortcut: --present flag, org.gtk.Actions present D-Bus action, X-KDE-Shortcuts in the desktop entry, zombie-primary window rebuild, launch.log diagnostics with panic hook, stronger KWin activation fallback, KGlobalAccel self-registration of a Meta+Return present action, and an AdwTabBox negative min-width clamp.</p>
+      </description>
+    </release>
+    <release version="0.2.12" date="2027-01-01">
+      <description>
+        <p>Idle CPU: superuser/remote polling walks only the focused pane process tree and skips unfocused windows.</p>
+      </description>
+    </release>
+    <release version="0.2.11" date="2026-12-31">
+      <description>
+        <p>KWin scripting fallback activation when a bare-command shortcut carries no xdg-activation token.</p>
+      </description>
+    </release>
     <release version="0.2.10" date="2026-12-31">
       <description>
         <p>Single instance: launching again (for example a Meta+Return shortcut bound to the launch command) now presents and focuses the existing window instead of opening a new one, forwarding the xdg-activation token so KDE Wayland can switch virtual desktop and grant focus. --standalone still starts a separate instance.</p>

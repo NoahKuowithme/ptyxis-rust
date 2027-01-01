@@ -125,6 +125,7 @@ cargo build --release
 ./target/release/ptyxis-rust --no-restore
 ./target/release/ptyxis-rust -- htop
 ./target/release/ptyxis-rust --standalone
+./target/release/ptyxis-rust --present
 ./target/release/ptyxis-rust --preferences
 ./target/release/ptyxis-rust --tab-with-profile=UUID
 ./target/release/ptyxis-rust --import-palette=FILE.palette
@@ -143,7 +144,7 @@ GSettings 的 `dev.ptyxis.Rust` schema 儲存；使用者 palette 位於 XDG 資
 
 ```bash
 scripts/build-deb.sh
-sudo apt install ./dist/ptyxis-rust_0.2.6_amd64.deb
+sudo apt install ./dist/ptyxis-rust_0.2.13_amd64.deb
 ```
 
 移除：
@@ -159,6 +160,69 @@ Ptyxis 並存：binary 名稱、應用程式 ID 與設定皆獨立，因此不�
 GSettings schema 仍嵌入 binary，套件不需系統 schema 或 maintainer
 script。執行期相依（GTK4、libadwaita、VTE、GLib）在組包時以
 `dpkg-shlibdeps` 推導。
+
+## 全域快捷鍵（Meta+Return）與喚醒
+
+本 app 為單一實例：再次啟動會喚醒既有視窗，不開新視窗。`--present`
+把這個行為明示化，是全域快捷鍵的建議指令（app 沒在跑時也會啟動）：
+
+```bash
+/usr/bin/ptyxis-rust --present
+```
+
+KDE Plasma 6 可靠的綁定方式：
+
+1. desktop entry 宣告了 `X-KDE-Shortcuts=Meta+Return`（與 Konsole
+   相同機制），且為 `DBusActivatable` 並安裝 D-Bus service 檔。
+   安裝 .deb 後開啟 System Settings > Shortcuts，搜尋
+   「Ptyxis Rust」，啟動快捷鍵會出現在清單中，可重新綁定，KDE 也會
+   提示衝突（例如 Meta+Return 已被 KWin 視窗操作佔用）。
+2. 或手動新增：System Settings > Shortcuts > Add New > Command or
+   Script，指令填 `/usr/bin/ptyxis-rust --present`，再指派
+   Meta+Return，立即生效。用 `kwriteconfig6` 手寫
+   `kglobalshortcutsrc` 要登出登入後才生效。
+
+檢查既有綁定／衝突：
+
+```bash
+grep -rn 'Meta+Return' ~/.config/kglobalshortcutsrc
+grep -i return ~/.config/kglobalshortcutsrc
+```
+
+另外，app 啟動時會向執行中的 KDE daemon 自行註冊 KGlobalAccel
+component/action（「present」，預設 Meta+Return）。這是直接跟執行中
+的 compositor 溝通，所以只要 app 在跑，就算 `kglobalshortcutsrc`
+裡的 `_launch` service 綁定是舊的、KWin 從沒載入（手改設定檔與
+`reloadConfig` 都已知會漏），Meta+Return 仍能喚醒視窗。它不會搶
+daemon 裡已被其他 action 佔用的鍵，會尊重既有綁定與在 System
+Settings 刻意解綁，可用 `PTYXIS_RUST_NO_GLOBAL_SHORTCUT=1` 停用。
+它本身無法冷啟動 app，冷啟動仍靠上面的 `_launch` 綁定（方式 1
+或 2）。註冊結果會寫進 `launch.log`（見下）。
+
+已在執行時的 D-Bus 備援喚醒（`org.gtk.Actions`）：
+
+```bash
+gdbus call --session --dest dev.ptyxis.Rust \
+  --object-path /dev/ptyxis/Rust \
+  --method org.gtk.Actions.Activate present '[]' '{}'
+```
+
+### 診斷「按快捷鍵沒反應」
+
+每次啟動都會把時間戳記的階段紀錄（args、renderer、session type、
+activation token、registry 視窗數、KWin fallback 結果、panic）append
+到 `~/.local/state/dev.ptyxis.Rust/launch.log`（同時輸出 stderr，
+超過 256 KiB 輪替）。按快捷鍵後 log 沒有新行，代表快捷鍵根本沒觸發
+（綁定／衝突問題，見上）；有新行但沒視窗，log 會顯示啟動停在哪一步。
+前台對照檢查：
+
+```bash
+ptyxis-rust                 # 在終端看 stderr
+GSK_RENDERER=gl ptyxis-rust # renderer 對照（預設 cairo）
+ptyxis-rust --no-restore    # session restore 對照
+ldd /usr/bin/ptyxis-rust    # 函式庫解析
+tail -n 50 ~/.local/state/dev.ptyxis.Rust/launch.log
+```
 
 ## 鍵盤快捷鍵
 

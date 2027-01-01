@@ -31,12 +31,87 @@ use vte::prelude::*;
 const APP_ID: &str = "dev.ptyxis.Rust";
 const APP_NAME: &str = "Ptyxis Rust";
 
+/// Launch diagnostics: a global-shortcut launch has no terminal, so
+/// stderr/journal alone cannot tell "shortcut never fired" from
+/// "started and exited". Every launch (including a second launch that
+/// only forwards to the primary instance) appends timestamped stage
+/// lines to `~/.local/state/dev.ptyxis.Rust/launch.log`, mirrored to
+/// stderr. Logging is best-effort: any failure is silently ignored and
+/// must never break startup. The file rotates to `launch.log.old`
+/// past 256 KiB so it stays bounded.
+fn launch_log_path() -> PathBuf {
+    // XDG state dir (glib 0.22 has no user_state_dir binding).
+    let state_home = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| home_dir().join(".local").join("state"));
+    state_home.join(APP_ID).join("launch.log")
+}
+
+fn launch_log(message: &str) {
+    eprintln!("ptyxis-rust: {message}");
+    let path = launch_log_path();
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    if let Ok(metadata) = std::fs::metadata(&path) {
+        if metadata.len() > 256 * 1024 {
+            let _ = std::fs::rename(&path, path.with_extension("log.old"));
+        }
+    }
+    let timestamp = glib::DateTime::now_local()
+        .and_then(|now| now.format("%Y-%m-%dT%H:%M:%S%z"))
+        .map(|text| text.to_string())
+        .unwrap_or_else(|_| "unknown-time".to_string());
+    let line = format!("[{timestamp} pid={}] {message}\n", std::process::id());
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Panics on the startup path (release builds abort) must leave a
+/// trace in launch.log, not just on a stderr nobody sees.
+fn install_panic_hook() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map(|location| {
+                format!(
+                    "{}:{}:{}",
+                    location.file(),
+                    location.line(),
+                    location.column()
+                )
+            })
+            .unwrap_or_else(|| "unknown location".to_string());
+        let payload = if let Some(text) = info.payload().downcast_ref::<&str>() {
+            (*text).to_string()
+        } else if let Some(text) = info.payload().downcast_ref::<String>() {
+            text.clone()
+        } else {
+            "non-string panic payload".to_string()
+        };
+        launch_log(&format!("PANIC at {location}: {payload}"));
+        previous(info);
+    }));
+}
+
 #[derive(Debug, Clone)]
 struct Options {
     working_directory: Option<PathBuf>,
     command: Vec<String>,
     restore_session: bool,
     standalone: bool,
+    present: bool,
+    gapplication_service: bool,
     import_palette: Option<PathBuf>,
     import_upstream: bool,
     apply_theme: bool,
@@ -52,6 +127,8 @@ impl Default for Options {
             command: Vec::new(),
             restore_session: true,
             standalone: std::env::var_os("PTYXIS_RUST_STANDALONE").is_some(),
+            present: false,
+            gapplication_service: false,
             import_palette: None,
             import_upstream: false,
             apply_theme: false,
@@ -69,7 +146,7 @@ enum ParseResult {
 
 fn print_help() {
     println!(
-        "{APP_NAME} {version}\n\nUsage: ptyxis-rust [OPTIONS] [-- COMMAND [ARGS...]]\n\nOptions:\n  -d, --working-directory DIR  Start in DIR\n      --no-restore             Do not restore or save the session layout\n      --standalone             Start a separate application instance\n      --import-palette=FILE    Import a .palette file and exit\n      --import-ptyxis-profiles Import profiles from an installed Ptyxis and exit\n      --apply-ptyxis-theme     Apply the installed Ptyxis theme (default profile, palette, font, interface style) and exit\n      --preferences            Open Preferences on startup\n      --tab-with-profile=UUID  Start a tab with the given profile UUID\n  -h, --help                   Show this help\n      --version                Show version",
+        "{APP_NAME} {version}\n\nUsage: ptyxis-rust [OPTIONS] [-- COMMAND [ARGS...]]\n\nOptions:\n  -d, --working-directory DIR  Start in DIR\n      --no-restore             Do not restore or save the session layout\n      --standalone             Start a separate application instance\n      --present                Present the running instance's window (starting it if needed); intended for a global shortcut such as Meta+Return\n      --import-palette=FILE    Import a .palette file and exit\n      --import-ptyxis-profiles Import profiles from an installed Ptyxis and exit\n      --apply-ptyxis-theme     Apply the installed Ptyxis theme (default profile, palette, font, interface style) and exit\n      --preferences            Open Preferences on startup\n      --tab-with-profile=UUID  Start a tab with the given profile UUID\n  -h, --help                   Show this help\n      --version                Show version",
         version = env!("CARGO_PKG_VERSION")
     );
 }
@@ -89,6 +166,11 @@ fn parse_options() -> ParseResult {
             }
             "--no-restore" => options.restore_session = false,
             "--standalone" => options.standalone = true,
+            "--present" => options.present = true,
+            // D-Bus activation (DBusActivatable desktop entry): the
+            // service file starts us with this flag and GApplication
+            // waits for an Activate call before building a window.
+            "--gapplication-service" => options.gapplication_service = true,
             "--import-ptyxis-profiles" => options.import_upstream = true,
             "--apply-ptyxis-theme" => options.apply_theme = true,
             "--preferences" => options.open_preferences = true,
@@ -1648,7 +1730,9 @@ fn build_window(
     tab_bar.set_view(Some(&tab_view));
     tab_bar.set_autohide(false);
     // Match upstream (expand-tabs defaults to false). Expanding a single
-    // tab made AdwTabBox report a negative min width on GTK 4.24.
+    // tab made AdwTabBox report a negative min width on GTK 4.24; the
+    // "tabbar tabbox { min-width: 0 }" CSS installed on activation
+    // clamps the remaining -6 report (also seen in Nautilus) at 0.
     tab_bar.set_expand_tabs(false);
     let new_tab_button = gtk::Button::builder()
         .icon_name("list-add-symbolic")
@@ -2571,32 +2655,65 @@ fn apply_benchmark_shape(state: &Rc<WindowState>) {
 /// to activate our window; a compositor-initiated activation is not
 /// subject to focus-stealing prevention and switches virtual desktop.
 fn kwin_activate_window() {
-    std::thread::spawn(|| {
-        let script = "\
-const wins = workspace.windowList ? workspace.windowList() : workspace.clientList();
-for (const w of wins) {
-    const cls = (w.resourceClass || \"\").toLowerCase();
-    const name = (w.resourceName || \"\").toLowerCase();
-    if (cls.includes(\"ptyxis\") || name.includes(\"ptyxis\")) {
-        w.minimized = false;
-        workspace.activeWindow = w;
-        break;
+    // Unique plugin/file per attempt: the previous script is kept
+    // loaded for ~500ms (below), so a rapid second attempt must not
+    // collide with it in KWin's scripting registry.
+    static ATTEMPT: AtomicUsize = AtomicUsize::new(0);
+    let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    std::thread::spawn(move || {
+        // Plasma 6 API: workspace.windowList(), w.desktops is an array
+        // of VirtualDesktop objects, workspace.currentDesktop is one
+        // such object (assigning w.desktops[0] switches to it).
+        // Plasma 5 names are guarded fallbacks. Match resourceClass /
+        // resourceName first; caption only as a last resort so a
+        // browser tab titled "ptyxis" cannot steal the activation.
+        let script = r#"
+function ptyxisFind() {
+    const wins = workspace.windowList ? workspace.windowList() : workspace.clientList();
+    for (const w of wins) {
+        const cls = (w.resourceClass || "").toLowerCase();
+        const name = (w.resourceName || "").toLowerCase();
+        if (cls.includes("ptyxis") || name.includes("ptyxis")) return w;
     }
+    for (const w of wins) {
+        const cap = (w.caption || "").toLowerCase();
+        if (cap.includes("ptyxis")) return w;
+    }
+    return null;
 }
-";
+try {
+    const w = ptyxisFind();
+    if (w) {
+        try { w.minimized = false; } catch (e) {}
+        try {
+            if (!w.onAllDesktops && w.desktops && w.desktops.length &&
+                !w.desktops.some(function (d) { return d === workspace.currentDesktop; })) {
+                workspace.currentDesktop = w.desktops[0];
+            }
+        } catch (e) {}
+        try { workspace.raiseWindow(w); } catch (e) {}
+        workspace.activeWindow = w;
+    }
+} catch (e) {}
+"#;
         let dir = glib::user_cache_dir().join(APP_ID);
         if std::fs::create_dir_all(&dir).is_err() {
+            launch_log("kwin fallback: cannot create cache dir");
             return;
         }
-        let path = dir.join("kwin-activate.js");
+        let plugin = format!("ptyxis-rust-activate-{}-{attempt}", std::process::id());
+        let path = dir.join(format!("{plugin}.js"));
         if std::fs::write(&path, script).is_err() {
+            launch_log("kwin fallback: cannot write script file");
             return;
         }
-        let Ok(conn) = gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>)
-        else {
-            return;
+        let conn = match gio::bus_get_sync(gio::BusType::Session, None::<&gio::Cancellable>) {
+            Ok(conn) => conn,
+            Err(error) => {
+                launch_log(&format!("kwin fallback: no session bus: {error}"));
+                return;
+            }
         };
-        let plugin = "ptyxis-rust-activate";
         let call = |object: &str, iface: &str, method: &str, params: Option<&glib::Variant>| {
             conn.call_sync(
                 Some("org.kde.KWin"),
@@ -2614,31 +2731,225 @@ for (const w of wins) {
             "/Scripting",
             "org.kde.kwin.Scripting",
             "loadScript",
-            Some(&(path.to_string_lossy().as_ref(), plugin).to_variant()),
+            Some(&(path.to_string_lossy().as_ref(), plugin.as_str()).to_variant()),
         );
-        if let Ok(reply) = loaded {
-            if let Some(id) = reply.child_value(0).get::<i32>() {
-                let object = format!("/Scripting/Script{id}");
-                let _ = call(&object, "org.kde.kwin.Script", "run", None);
-                let _ = call(&object, "org.kde.kwin.Script", "stop", None);
+        match loaded {
+            Ok(reply) => {
+                if let Some(id) = reply.child_value(0).get::<i32>() {
+                    let object = format!("/Scripting/Script{id}");
+                    match call(&object, "org.kde.kwin.Script", "run", None) {
+                        Ok(_) => launch_log(&format!("kwin fallback: script {id} ran")),
+                        Err(error) => {
+                            launch_log(&format!("kwin fallback: run failed: {error}"))
+                        }
+                    }
+                    // Do not stop/unload immediately: give KWin time to
+                    // execute the script before tearing it down.
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let _ = call(&object, "org.kde.kwin.Script", "stop", None);
+                } else {
+                    launch_log("kwin fallback: loadScript returned no script id");
+                }
+            }
+            Err(error) => {
+                launch_log(&format!("kwin fallback: loadScript failed: {error}"));
             }
         }
         let _ = call(
             "/Scripting",
             "org.kde.kwin.Scripting",
             "unloadScript",
-            Some(&(plugin,).to_variant()),
+            Some(&(plugin.as_str(),).to_variant()),
         );
+        let _ = std::fs::remove_file(&path);
     });
 }
 
-fn present_existing_window(app: &adw::Application, startup_id: Option<&str>) {
-    let token = startup_id.filter(|id| !id.is_empty());
-    eprintln!(
-        "ptyxis-rust: re-activation received (activation token: {})",
-        if token.is_some() { "yes" } else { "no" }
+/// Self-register a KGlobalAccel global shortcut (KDE Plasma) for
+/// presenting the window, as a second binding path next to the
+/// desktop entry's `_launch` service shortcut.
+///
+/// Why both: the `_launch` binding (X-KDE-Shortcuts in the desktop
+/// entry, stored under [services][dev.ptyxis.Rust.desktop] in
+/// kglobalshortcutsrc) is what cold-starts the app, but it only
+/// takes effect when KWin's kglobalaccel actually loads it — a
+/// hand-written or stale config entry can sit in the file while
+/// the running compositor never fires it, and reloadConfig does
+/// not reliably pick it up. Registering our own component/action
+/// over D-Bus talks to the live daemon, so once the app is running
+/// Meta+Return presents the window even if the service binding is
+/// stale. It cannot cold-start the app by itself; keep the
+/// `_launch` binding for that.
+///
+/// Conflict safety: the daemon does not steal a key that another
+/// action already owns (the Shortcuts KCM clears the other action
+/// explicitly after asking), so if `_launch` already owns
+/// Meta+Return our setShortcutKeys simply assigns nothing and the
+/// service binding keeps working. We also never override an
+/// existing assignment for our own action, and if a default is
+/// already recorded but no active key, the user unbound it in
+/// System Settings and we respect that. Opt out entirely with
+/// PTYXIS_RUST_NO_GLOBAL_SHORTCUT=1.
+///
+/// D-Bus API (org.kde.KGlobalAccel on /kglobalaccel, KF6):
+/// doRegister(as actionId), shortcutKeys(as) -> a(ai),
+/// defaultShortcutKeys(as) -> a(ai),
+/// setShortcutKeys(as, a(ai) keys, u flags) -> a(ai) with
+/// flags SetPresent=2, IsDefault=8. Keys are QKeySequence values
+/// marshalled as (ai); Meta+Return is Qt::MetaModifier
+/// (0x10000000) | Qt::Key_Return (0x01000004). Presses arrive as
+/// org.kde.kglobalaccel.Component.globalShortcutPressed(s, s, x)
+/// on /component/<unique with non-[A-Za-z0-9_] replaced by _>.
+fn register_kglobalaccel_shortcut(
+    app: &adw::Application,
+    activate: Rc<dyn Fn(&adw::Application, Option<&str>, bool)>,
+) {
+    if std::env::var_os("PTYXIS_RUST_NO_GLOBAL_SHORTCUT").is_some() {
+        launch_log("kglobalaccel: disabled via PTYXIS_RUST_NO_GLOBAL_SHORTCUT");
+        return;
+    }
+    let Some(conn) = app.dbus_connection() else {
+        launch_log("kglobalaccel: no D-Bus connection, skipping registration");
+        return;
+    };
+    // Subscribe before registering so no press can be missed, and
+    // so a key the user binds to our action later in System
+    // Settings also works without restarting the app.
+    let app_weak = app.downgrade();
+    conn.signal_subscribe(
+        Some("org.kde.kglobalaccel"),
+        Some("org.kde.kglobalaccel.Component"),
+        Some("globalShortcutPressed"),
+        Some("/component/dev_ptyxis_Rust"),
+        None,
+        gio::DBusSignalFlags::NONE,
+        move |_conn, _sender, _path, _iface, _signal, params| {
+            let component = params.child_value(0).get::<String>();
+            let action = params.child_value(1).get::<String>();
+            if component.as_deref() == Some(APP_ID) && action.as_deref() == Some("present") {
+                launch_log("kglobalaccel: present shortcut pressed");
+                if let Some(app) = app_weak.upgrade() {
+                    activate(&app, None, true);
+                }
+            }
+        },
     );
-    let state = WINDOWS.with(|windows| windows.borrow().last().cloned());
+    // Registration calls run on a thread (GDBusConnection is
+    // thread-safe) so a slow/absent daemon can never delay startup.
+    std::thread::spawn(move || {
+        let action_id: Vec<String> = vec![
+            APP_ID.to_string(),
+            "present".to_string(),
+            APP_NAME.to_string(),
+            "Present Ptyxis Rust window".to_string(),
+        ];
+        let call = |method: &str, params: glib::Variant| {
+            conn.call_sync(
+                Some("org.kde.kglobalaccel"),
+                "/kglobalaccel",
+                "org.kde.KGlobalAccel",
+                method,
+                Some(&params),
+                None,
+                gio::DBusCallFlags::NONE,
+                2000,
+                None::<&gio::Cancellable>,
+            )
+        };
+        let keys_of = |reply: &glib::Variant| -> Vec<Vec<i32>> {
+            reply
+                .child_value(0)
+                .get::<Vec<(Vec<i32>,)>>()
+                .map(|keys| keys.into_iter().map(|(seq,)| seq).collect())
+                .unwrap_or_default()
+        };
+        if let Err(error) = call("doRegister", (action_id.clone(),).to_variant()) {
+            // Not KDE, or daemon absent: the _launch binding and
+            // --present remain the wake-up paths.
+            launch_log(&format!("kglobalaccel: doRegister failed (not KDE?): {error}"));
+            return;
+        }
+        let active = call("shortcutKeys", (action_id.clone(),).to_variant())
+            .map(|reply| keys_of(&reply))
+            .unwrap_or_default();
+        if !active.is_empty() {
+            launch_log(&format!(
+                "kglobalaccel: present action already bound to {active:?}, leaving it"
+            ));
+            return;
+        }
+        let default = call("defaultShortcutKeys", (action_id.clone(),).to_variant())
+            .map(|reply| keys_of(&reply))
+            .unwrap_or_default();
+        if !default.is_empty() {
+            launch_log(
+                "kglobalaccel: present action has a default but no active key \
+                 (unbound in System Settings), respecting that",
+            );
+            return;
+        }
+        // First registration: record Meta+Return as the default
+        // (restorable in System Settings), then claim it as the
+        // active key. If another action (e.g. the _launch service
+        // binding) already owns it in the live daemon, the daemon
+        // assigns nothing and returns an empty list.
+        let meta_return: i32 = 0x1100_0004; // Qt::MetaModifier | Qt::Key_Return
+        let keys = vec![(vec![meta_return],)];
+        let _ = call(
+            "setShortcutKeys",
+            (action_id.clone(), keys.clone(), 8u32).to_variant(), // IsDefault
+        );
+        match call(
+            "setShortcutKeys",
+            (action_id, keys, 2u32).to_variant(), // SetPresent
+        ) {
+            Ok(reply) => {
+                let assigned = keys_of(&reply);
+                if assigned.is_empty() {
+                    launch_log(
+                        "kglobalaccel: Meta+Return already owned by another action \
+                         in the live daemon (likely the _launch service binding); \
+                         present action registered without a key",
+                    );
+                } else {
+                    launch_log(&format!(
+                        "kglobalaccel: present action bound to {assigned:?} (Meta+Return)"
+                    ));
+                }
+            }
+            Err(error) => {
+                launch_log(&format!("kglobalaccel: setShortcutKeys failed: {error}"));
+            }
+        }
+    });
+}
+
+/// Present the existing main window if one is alive. Returns false
+/// when the registry has no live window (e.g. a zombie primary whose
+/// window was destroyed but whose process lingered): the caller must
+/// build a fresh window instead of presenting an empty registry.
+fn present_existing_window(app: &adw::Application, startup_id: Option<&str>) -> bool {
+    let token = startup_id.filter(|id| !id.is_empty());
+    let registry_count = WINDOWS.with(|windows| windows.borrow().len());
+    launch_log(&format!(
+        "re-activation received (activation token: {}, registry windows: {registry_count})",
+        if token.is_some() { "yes" } else { "no" }
+    ));
+    // A registry entry whose window is no longer among the app's
+    // toplevels is dead weight from a destroyed window; skip it.
+    let app_windows = app.windows();
+    let state = WINDOWS.with(|windows| {
+        windows
+            .borrow()
+            .iter()
+            .rev()
+            .find(|state| {
+                app_windows
+                    .iter()
+                    .any(|window| window == state.window.upcast_ref::<gtk::Window>())
+            })
+            .cloned()
+    });
     if let Some(state) = state {
         if let Some(startup_id) = token {
             state.window.set_startup_id(startup_id);
@@ -2647,12 +2958,24 @@ fn present_existing_window(app: &adw::Application, startup_id: Option<&str>) {
         if token.is_none() {
             kwin_activate_window();
         }
+        // Even with a token, present() can lose to focus-stealing
+        // prevention; if the window is still not active shortly
+        // after, ask KWin directly.
+        let weak_window = state.window.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+            if let Some(window) = weak_window.upgrade() {
+                if !window.is_active() {
+                    launch_log("window still not active 300ms after present; kwin fallback");
+                    kwin_activate_window();
+                }
+            }
+        });
         if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
             glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
                 pane.terminal.grab_focus();
             });
         }
-        return;
+        return true;
     }
     if let Some(window) = app
         .active_window()
@@ -2665,10 +2988,46 @@ fn present_existing_window(app: &adw::Application, startup_id: Option<&str>) {
         if token.is_none() {
             kwin_activate_window();
         }
+        let weak_window = window.downgrade();
+        glib::timeout_add_local_once(std::time::Duration::from_millis(300), move || {
+            if let Some(window) = weak_window.upgrade() {
+                if !window.is_active() {
+                    launch_log("window still not active 300ms after present; kwin fallback");
+                    kwin_activate_window();
+                }
+            }
+        });
+        return true;
     }
+    launch_log("re-activation: no live window to present");
+    false
 }
 
 fn main() -> glib::ExitCode {
+    // First thing, before option parsing or any GTK work: leave a
+    // trace even if startup dies immediately. A second launch that
+    // forwards to the primary instance also logs here, then exits;
+    // the primary logs the matching re-activation line.
+    install_panic_hook();
+    launch_log(&format!(
+        "launch: version={} args={:?} GSK_RENDERER={} XDG_SESSION_TYPE={} WAYLAND_DISPLAY={} activation-token={}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::args().collect::<Vec<_>>(),
+        std::env::var("GSK_RENDERER").unwrap_or_else(|_| "(unset, default cairo)".to_string()),
+        std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "(unset)".to_string()),
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+            "set"
+        } else {
+            "unset"
+        },
+        if std::env::var_os("XDG_ACTIVATION_TOKEN").is_some()
+            || std::env::var_os("DESKTOP_STARTUP_ID").is_some()
+        {
+            "yes"
+        } else {
+            "no"
+        },
+    ));
     // Memory budget (PSS <= 100 MiB idle): the GL/Vulkan GSK renderer
     // pulls Mesa/LLVM and large GPU texture heaps into the process
     // (measured 237 MiB PSS in VM, ~300 MiB on the target laptop).
@@ -2689,7 +3048,10 @@ fn main() -> glib::ExitCode {
     let started = Instant::now();
     let options = match parse_options() {
         ParseResult::Run(options) => options,
-        ParseResult::Exit(code) => return glib::ExitCode::from(code as u8),
+        ParseResult::Exit(code) => {
+            launch_log(&format!("exiting after option parsing: code {code}"));
+            return glib::ExitCode::from(code as u8);
+        }
     };
     if let Some(path) = &options.import_palette {
         return match import_palette(path, &user_palette_dir()) {
@@ -2712,7 +3074,7 @@ fn main() -> glib::ExitCode {
         let mut settings = match AppSettings::load() {
             Ok(settings) => settings,
             Err(error) => {
-                eprintln!("ptyxis-rust: failed to load settings: {error}");
+                launch_log(&format!("failed to load settings: {error}"));
                 return glib::ExitCode::from(1);
             }
         };
@@ -2785,7 +3147,7 @@ fn main() -> glib::ExitCode {
         let mut settings = match AppSettings::load() {
             Ok(settings) => settings,
             Err(error) => {
-                eprintln!("ptyxis-rust: failed to load settings: {error}");
+                launch_log(&format!("failed to load settings: {error}"));
                 return glib::ExitCode::from(1);
             }
         };
@@ -2805,7 +3167,7 @@ fn main() -> glib::ExitCode {
     let settings = match AppSettings::load() {
         Ok(settings) => settings,
         Err(error) => {
-            eprintln!("ptyxis-rust: failed to load settings: {error}");
+            launch_log(&format!("failed to load settings: {error}"));
             return glib::ExitCode::from(1);
         }
     };
@@ -2868,23 +3230,41 @@ fn main() -> glib::ExitCode {
     install_accelerators(&app, &shared);
 
     let standalone = options.standalone;
-    let first_activation = Rc::new(Cell::new(true));
-    let activate: Rc<dyn Fn(&adw::Application, Option<&str>)> = Rc::new(move |app, startup_id| {
-        if let Some(display) = gtk::gdk::Display::default() {
-            let provider = gtk::CssProvider::new();
-            provider.load_from_string(
-                "scrollbar.overlay-indicator.vertical range.vertical trough slider { outline-width: 0; }",
-            );
-            gtk::style_context_add_provider_for_display(
-                &display,
-                &provider,
-                gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-            );
+    let present_flag = options.present;
+    let gapplication_service = options.gapplication_service;
+    // Whether a window was ever built in this process. Re-activation
+    // is decided by whether a *live* window exists (registry), not by
+    // activation count: a zombie primary whose window was destroyed
+    // must rebuild a window, not present an empty registry.
+    let built_once = Rc::new(Cell::new(false));
+    let css_installed = Rc::new(Cell::new(false));
+    let activate: Rc<dyn Fn(&adw::Application, Option<&str>, bool)> =
+        Rc::new(move |app, startup_id, present_requested| {
+        if !css_installed.replace(true) {
+            if let Some(display) = gtk::gdk::Display::default() {
+                let provider = gtk::CssProvider::new();
+                provider.load_from_string(
+                    "scrollbar.overlay-indicator.vertical range.vertical trough slider { outline-width: 0; } \
+                     tabbar tabbox, tabbar tabboxchild, tabbar tab { min-width: 0; }",
+                );
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+            }
         }
-        if !first_activation.replace(false) {
-            present_existing_window(app, startup_id);
-            return;
+        let rebuilding = built_once.get();
+        if rebuilding {
+            if present_requested {
+                launch_log("explicit --present / present action received");
+            }
+            if present_existing_window(app, startup_id) {
+                return;
+            }
+            launch_log("no live window in registry; rebuilding window (zombie primary)");
         }
+        built_once.set(true);
 
         let restore_enabled =
             options.restore_session && shared.settings.borrow().general.restore_session;
@@ -2900,7 +3280,7 @@ fn main() -> glib::ExitCode {
             .unwrap_or_else(home_dir);
 
         let restored = if restore_enabled
-            && options.command.is_empty()
+            && (rebuilding || options.command.is_empty())
             && options.working_directory.is_none()
             && options.tab_with_profile.is_none()
         {
@@ -2927,17 +3307,21 @@ fn main() -> glib::ExitCode {
                 state.tab_view.set_selected_page(&page);
             }
         } else {
-            let uuid = options
-                .tab_with_profile
-                .clone()
-                .unwrap_or_else(|| state.focused_profile_uuid());
+            let uuid = if rebuilding {
+                state.focused_profile_uuid()
+            } else {
+                options
+                    .tab_with_profile
+                    .clone()
+                    .unwrap_or_else(|| state.focused_profile_uuid())
+            };
             let profile = state.profile(&uuid);
             let cwd = if options.working_directory.is_some() {
                 cwd
             } else {
                 initial_cwd_for_profile(&profile, &cwd)
             };
-            let command = if options.command.is_empty() {
+            let command = if rebuilding || options.command.is_empty() {
                 None
             } else {
                 Some(options.command.clone())
@@ -2945,8 +3329,10 @@ fn main() -> glib::ExitCode {
             state.add_fresh_tab(cwd, command, profile.uuid);
         }
 
-        apply_benchmark_shape(&state);
-        if options.open_preferences || std::env::var_os("PTYXIS_RUST_OPEN_PREFERENCES").is_some() {
+        if !rebuilding {
+            apply_benchmark_shape(&state);
+        }
+        if !rebuilding && options.open_preferences || std::env::var_os("PTYXIS_RUST_OPEN_PREFERENCES").is_some() {
             let page = options
                 .preferences_page
                 .clone()
@@ -2968,6 +3354,10 @@ fn main() -> glib::ExitCode {
             state.window.set_startup_id(startup_id);
         }
         state.window.present();
+        launch_log(&format!(
+            "window built and presented (registry windows: {})",
+            WINDOWS.with(|windows| windows.borrow().len())
+        ));
         if let Some(pane) = state.selected_tab().and_then(|tab| tab.focused_pane()) {
             glib::timeout_add_local_once(std::time::Duration::from_millis(50), move || {
                 pane.terminal.grab_focus();
@@ -2976,7 +3366,35 @@ fn main() -> glib::ExitCode {
     });
     {
         let activate = activate.clone();
-        app.connect_activate(move |app| activate(app, None));
+        let present = present_flag;
+        app.connect_activate(move |app| activate(app, None, present));
+    }
+    // D-Bus wake-up interface: org.gtk.Actions "present" on the
+    // application object, as a fallback global-shortcut binding:
+    //   gdbus call --session --dest dev.ptyxis.Rust \
+    //     --object-path /dev/ptyxis/Rust \
+    //     --method org.gtk.Actions.Activate present '[]' '{}'
+    // (Only reaches a running instance; bind --present to also
+    // start the app when it is not running.)
+    {
+        let activate = activate.clone();
+        let action = gio::SimpleAction::new("present", None);
+        let app_weak = app.downgrade();
+        action.connect_activate(move |_, _| {
+            if let Some(app) = app_weak.upgrade() {
+                activate(&app, None, true);
+            }
+        });
+        app.add_action(&action);
+    }
+    if !standalone {
+        // Primary instance only: startup is not emitted for a
+        // remote second launch, and standalone instances must not
+        // fight over the same KGlobalAccel component.
+        let activate = activate.clone();
+        app.connect_startup(move |app| {
+            register_kglobalaccel_shortcut(app, activate.clone());
+        });
     }
     if !standalone {
         let activate = activate.clone();
@@ -2995,11 +3413,35 @@ fn main() -> glib::ExitCode {
                 .or_else(|| command_line.getenv("XDG_ACTIVATION_TOKEN").map(|s| s.to_string()))
                 .or_else(|| command_line.getenv("DESKTOP_STARTUP_ID").map(|s| s.to_string()))
                 .filter(|id| !id.is_empty());
-            activate(app, startup_id.as_deref());
+            let present_requested = command_line
+                .arguments()
+                .iter()
+                .any(|arg| arg.to_string_lossy() == "--present");
+            launch_log(&format!(
+                "command line forwarded from second launch (present: {present_requested}, token: {})",
+                if startup_id.is_some() { "yes" } else { "no" }
+            ));
+            activate(app, startup_id.as_deref(), present_requested);
             glib::ExitCode::SUCCESS
         });
     }
 
     // Options were parsed above; do not let GTK reinterpret a user command.
-    app.run_with_args(&["ptyxis-rust"])
+    launch_log(&format!(
+        "entering application run loop (standalone: {standalone}, present: {})",
+        present_flag
+    ));
+    // Forward only --present: the primary instance reads it from the
+    // forwarded command line, while a user command after `--` must
+    // never be reinterpreted by GTK.
+    let mut run_args: Vec<&str> = vec!["ptyxis-rust"];
+    if present_flag {
+        run_args.push("--present");
+    }
+    if gapplication_service {
+        run_args.push("--gapplication-service");
+    }
+    let exit_code = app.run_with_args(&run_args);
+    launch_log(&format!("application run loop exited: {exit_code:?}"));
+    exit_code
 }

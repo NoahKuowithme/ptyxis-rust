@@ -50,6 +50,7 @@ install -d -m 0755 \
   "$PKG/DEBIAN" \
   "$PKG/usr/bin" \
   "$PKG/usr/share/applications" \
+  "$PKG/usr/share/dbus-1/services" \
   "$PKG/usr/share/icons/hicolor/scalable/apps" \
   "$PKG/usr/share/metainfo" \
   "$PKG/usr/share/doc/$PACKAGE"
@@ -58,6 +59,8 @@ install -d -m 0755 \
 install -m 0755 "$BIN" "$PKG/usr/bin/ptyxis-rust"
 install -m 0644 "$ROOT/data/$APP_ID.desktop" \
   "$PKG/usr/share/applications/$APP_ID.desktop"
+install -m 0644 "$ROOT/data/$APP_ID.service" \
+  "$PKG/usr/share/dbus-1/services/$APP_ID.service"
 install -m 0644 "$ROOT/data/$APP_ID.svg" \
   "$PKG/usr/share/icons/hicolor/scalable/apps/$APP_ID.svg"
 install -m 0644 "$ROOT/data/$APP_ID.metainfo.xml" \

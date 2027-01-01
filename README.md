@@ -145,6 +145,7 @@ Useful launch forms:
 ./target/release/ptyxis-rust --no-restore
 ./target/release/ptyxis-rust -- htop
 ./target/release/ptyxis-rust --standalone
+./target/release/ptyxis-rust --present
 ./target/release/ptyxis-rust --preferences
 ./target/release/ptyxis-rust --tab-with-profile=UUID
 ./target/release/ptyxis-rust --import-palette=FILE.palette
@@ -164,7 +165,7 @@ A Debian package can be built from this tree:
 
 ```bash
 scripts/build-deb.sh
-sudo apt install ./dist/ptyxis-rust_0.2.6_amd64.deb
+sudo apt install ./dist/ptyxis-rust_0.2.13_amd64.deb
 ```
 
 Remove it with:
@@ -182,6 +183,80 @@ conflict is declared. The GSettings schema stays embedded in the binary,
 so the package needs no system schema or maintainer scripts. Runtime
 dependencies (GTK4, libadwaita, VTE, GLib) are derived with
 `dpkg-shlibdeps` at package build time.
+
+## Global shortcut (Meta+Return) and wake-up
+
+The app is single-instance: launching it again presents the existing
+window instead of opening a new one. `--present` makes that explicit
+and is the intended global-shortcut command (it also starts the app
+when it is not running):
+
+```bash
+/usr/bin/ptyxis-rust --present
+```
+
+On KDE Plasma 6 the reliable binding paths are:
+
+1. The desktop entry declares `X-KDE-Shortcuts=Meta+Return` (the same
+   mechanism Konsole uses) and is `DBusActivatable` with an installed
+   D-Bus service file, so after installing the .deb, open
+   System Settings > Shortcuts and search for "Ptyxis Rust": the
+   launch shortcut appears there, can be rebound, and KDE warns about
+   conflicts (for example if Meta+Return is already taken by a KWin
+   window operation).
+2. Or add it manually: System Settings > Shortcuts > Add New >
+   Command or Script, command `/usr/bin/ptyxis-rust --present`, then
+   assign Meta+Return. This takes effect immediately. Writing
+   `kglobalshortcutsrc` with `kwriteconfig6` by hand only takes
+   effect after logging out and back in.
+
+Check for existing bindings/conflicts:
+
+```bash
+grep -rn 'Meta+Return' ~/.config/kglobalshortcutsrc
+grep -i return ~/.config/kglobalshortcutsrc
+```
+
+In addition, on startup the app registers its own KGlobalAccel
+component/action ("present", default Meta+Return) with the live KDE
+daemon. That talks to the running compositor directly, so once the
+app is running Meta+Return presents the window even if the `_launch`
+service binding in `kglobalshortcutsrc` is stale and KWin never
+loaded it (hand-edited config entries and `reloadConfig` are known
+to miss this). It never steals a key another action already owns in
+the daemon, respects an existing binding or a deliberate unbind in
+System Settings, and can be disabled with
+`PTYXIS_RUST_NO_GLOBAL_SHORTCUT=1`. It cannot cold-start the app by
+itself; keep the `_launch` binding (path 1 or 2 above) for that.
+Registration outcome is written to `launch.log` (see below).
+
+Fallback wake-up for an already-running instance over D-Bus
+(`org.gtk.Actions`):
+
+```bash
+gdbus call --session --dest dev.ptyxis.Rust \
+  --object-path /dev/ptyxis/Rust \
+  --method org.gtk.Actions.Activate present '[]' '{}'
+```
+
+### Diagnosing "the shortcut does nothing"
+
+Every launch appends timestamped stage lines (args, renderer,
+session type, activation token, registry window count, KWin
+fallback result, panics) to
+`~/.local/state/dev.ptyxis.Rust/launch.log` (mirrored to stderr,
+rotated past 256 KiB). If pressing the shortcut adds no line, the
+shortcut never fired (binding/conflict problem, see above). If a
+line appears but no window, the log shows where startup stopped.
+Foreground checks:
+
+```bash
+ptyxis-rust                 # stderr visible in the terminal
+GSK_RENDERER=gl ptyxis-rust # renderer comparison (default: cairo)
+ptyxis-rust --no-restore    # session-restore comparison
+ldd /usr/bin/ptyxis-rust    # library resolution
+tail -n 50 ~/.local/state/dev.ptyxis.Rust/launch.log
+```
 
 ## Keyboard shortcuts
 
